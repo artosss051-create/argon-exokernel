@@ -550,13 +550,14 @@ impl NeuronShard {
         }
         let post_sign = self.sign_for_neuron(post_local);
 
-        for idx in 0..MAX_FAN_IN {
+                for idx in 0..MAX_FAN_IN {
             let syn = &mut self.in_slots[post_local][idx];
             if !syn.is_occupied() {
                 continue;
             }
-            let pre_core = (syn.pre_global as usize) / SHARD_SIZE;
-            let pre_local = (syn.pre_global as usize) % SHARD_SIZE;
+            let pre_global = syn.pre_global;
+            let pre_core = (pre_global as usize) / SHARD_SIZE;
+            let pre_local = (pre_global as usize) % SHARD_SIZE;
 
             let pre_ts = if pre_core == self.core_id {
                 self.bank.last_spike_ts[pre_local]
@@ -576,10 +577,14 @@ impl NeuronShard {
                     let new_w = pre_sign * mag;
                     if new_w != syn.weight {
                         syn.weight = new_w;
-                        self.sync_weight_to_pre(syn.pre_global, post_local, new_w, snn_cores);
+                        self.sync_weight_to_pre(pre_global, post_local, new_w, snn_cores);
                     }
                 } else if syn.acc.abs() < THRESH_PRUNE {
                     syn.active = 0;
+                }
+            }
+        }
+
                 }
             }
         }
