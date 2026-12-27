@@ -576,8 +576,8 @@ impl NeuronShard {
                     let mag = ((syn.acc.abs() >> 8) as i8).clamp(1, 3);
                     let new_w = pre_sign * mag;
                     if new_w != syn.weight {
-                        syn.weight = new_w;
                         self.sync_weight_to_pre(pre_global, post_local, new_w, snn_cores);
+
                     }
                 } else if syn.acc.abs() < THRESH_PRUNE {
                     syn.active = 0;
