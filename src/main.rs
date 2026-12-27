@@ -125,16 +125,17 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
             };
             REWARD.store(r, Ordering::Release);
 
-            if pred_angle < -2 {
-                SENSOR_LEFT_DRIVE.store(3, Ordering::Release);
+                       if pred_angle < -2 {
+                SENSOR_LEFT_DRIVE.store(4, Ordering::Release);
                 SENSOR_RIGHT_DRIVE.store(0, Ordering::Release);
             } else if pred_angle > 2 {
                 SENSOR_LEFT_DRIVE.store(0, Ordering::Release);
-                SENSOR_RIGHT_DRIVE.store(3, Ordering::Release);
+                SENSOR_RIGHT_DRIVE.store(4, Ordering::Release);
             } else {
-                SENSOR_LEFT_DRIVE.store(1, Ordering::Release);
-                SENSOR_RIGHT_DRIVE.store(1, Ordering::Release);
+                SENSOR_LEFT_DRIVE.store(2, Ordering::Release);
+                SENSOR_RIGHT_DRIVE.store(2, Ordering::Release);
             }
+
 
             if now_ts % 50 == 0 {
                 kprintln!(
