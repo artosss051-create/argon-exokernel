@@ -1,7 +1,7 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // ===================================================================== //
 // 1. ГЛОБАЛЬНЫЕ КОНСТАНТЫ ЯДРА И БАЗОВЫЕ СТРУКТУРЫ ДАННЫХ               //
@@ -216,7 +216,7 @@ pub unsafe fn isolate_and_enable_simd() {
         asm!(
             "xor ecx, ecx",
             "xgetbv",
-            "or eax, 0b111",
+            "or eax, 0x7",
             "xsetbv",
             out("eax") _,
             out("edx") _,
