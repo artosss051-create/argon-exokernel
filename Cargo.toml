@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-limine = "0.3"
+limine = "0.5"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 
 [profile.release]
