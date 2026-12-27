@@ -16,6 +16,7 @@ pub const EVENT_HEAP_CAP: usize = 1024;
 pub const MAX_FAN_OUT: usize = 16;
 pub const MAX_FAN_IN: usize = 16;
 pub const SYNAPTOGENESIS_PERIOD: u32 = 4;
+pub const PRUNE_WINDOW_SIZE: usize = 32;
 
 // Фиксированная точка Q8.8 (256 = 1.0)
 pub const FP_SHIFT: u32 = 8;
@@ -24,8 +25,8 @@ pub const FP_ONE: i32 = 1 << FP_SHIFT; // 256
 // Пороги R-STDP и структурного синаптогенеза
 const ACC_LIMIT: i16 = 768;             // ±3.0
 const THRESH_ACTIVE: i16 = 358;         // ±1.4 (созревание прото-синапса в рабочий)
-const THRESH_PRUNE: i16 = 180;          // ±0.7 (деактивация при отсутствии подкрепления)
-const THRESH_DEATH: i16 = 120;          // ±0.47 (отмирание и удаление слота синапса)
+const THRESH_PRUNE: i16 = 210;          // ±0.82 (строгая деактивация без подкрепления)
+const THRESH_DEATH: i16 = 140;          // ±0.55 (отмирание и удаление слота синапса)
 
 // Параметры гомеостаза (Intrinsic Plasticity / Адаптивный порог)
 const BASE_THRESHOLD: i16 = 3 * FP_ONE as i16; // 768 (3.0)
@@ -75,57 +76,54 @@ impl Xorshift64 {
 }
 
 // ===================================================================== //
-// 3. СИНАПТИЧЕСКИЕ СЛОТЫ И R-STDP                                       //
+// 3. ЧИСТАЯ SoA-РАСКЛАДКА СИНАПТИЧЕСКИХ БАНКОВ (OUT & IN)               //
 // ===================================================================== //
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct OutSynapse {
-    pub target_global: u32,
-    pub weight: i8,
-    pub delay: u8,
-    pub active: u8,
-    pub _pad: u8,
-    pub acc: i16,
+#[repr(C, align(64))]
+pub struct OutSynapseSoA {
+    pub target_global: [[u32; MAX_FAN_OUT]; SHARD_SIZE],
+    pub weight: [[i8; MAX_FAN_OUT]; SHARD_SIZE],
+    pub delay: [[u8; MAX_FAN_OUT]; SHARD_SIZE],
+    pub active: [[u8; MAX_FAN_OUT]; SHARD_SIZE],
+    pub acc: [[i16; MAX_FAN_OUT]; SHARD_SIZE],
 }
 
-impl OutSynapse {
-    pub const EMPTY: Self = Self {
-        target_global: u32::MAX,
-        weight: 0,
-        delay: 1,
-        active: 0,
-        _pad: 0,
-        acc: 0,
-    };
+impl OutSynapseSoA {
+    pub const fn new() -> Self {
+        Self {
+            target_global: [[u32::MAX; MAX_FAN_OUT]; SHARD_SIZE],
+            weight: [[0; MAX_FAN_OUT]; SHARD_SIZE],
+            delay: [[1; MAX_FAN_OUT]; SHARD_SIZE],
+            active: [[0; MAX_FAN_OUT]; SHARD_SIZE],
+            acc: [[0; MAX_FAN_OUT]; SHARD_SIZE],
+        }
+    }
 
     #[inline(always)]
-    pub fn is_occupied(&self) -> bool {
-        self.target_global != u32::MAX
+    pub fn clear_slot(&mut self, neuron: usize, slot: usize) {
+        self.target_global[neuron][slot] = u32::MAX;
+        self.weight[neuron][slot] = 0;
+        self.delay[neuron][slot] = 1;
+        self.active[neuron][slot] = 0;
+        self.acc[neuron][slot] = 0;
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub struct InSynapse {
-    pub pre_global: u32,
-    pub weight: i8,
-    pub active: u8,
-    pub _pad: [u8; 2],
-    pub acc: i16,
+#[repr(C, align(64))]
+pub struct InSynapseSoA {
+    pub pre_global: [[u32; MAX_FAN_IN]; SHARD_SIZE],
+    pub weight: [[i8; MAX_FAN_IN]; SHARD_SIZE],
+    pub active: [[u8; MAX_FAN_IN]; SHARD_SIZE],
+    pub acc: [[i16; MAX_FAN_IN]; SHARD_SIZE],
 }
 
-impl InSynapse {
-    pub const EMPTY: Self = Self {
-        pre_global: u32::MAX,
-        weight: 0,
-        active: 0,
-        _pad: [0; 2],
-        acc: 0,
-    };
-
-    #[inline(always)]
-    pub fn is_occupied(&self) -> bool {
-        self.pre_global != u32::MAX
+impl InSynapseSoA {
+    pub const fn new() -> Self {
+        Self {
+            pre_global: [[u32::MAX; MAX_FAN_IN]; SHARD_SIZE],
+            weight: [[0; MAX_FAN_IN]; SHARD_SIZE],
+            active: [[0; MAX_FAN_IN]; SHARD_SIZE],
+            acc: [[0; MAX_FAN_IN]; SHARD_SIZE],
+        }
     }
 }
 
@@ -212,12 +210,12 @@ impl<const CAP: usize> StaticEventMinHeap<CAP> {
 // ===================================================================== //
 #[repr(C, align(32))]
 pub struct Avx2NeuronBank {
-    pub potentials: [i16; SHARD_SIZE],        // 1024 байта (кратно 32)
-    pub thresholds: [i16; SHARD_SIZE],        // 1024 байта (кратно 32)
-    pub last_ts: [u32; SHARD_SIZE],           // 2048 байт
-    pub last_spike_ts: [u32; SHARD_SIZE],     // 2048 байт
-    pub is_inhibitory: [u8; SHARD_SIZE],      // 512 байт
-    pub spike_bitmap: [u64; SHARD_SIZE / 64], // 64 байта = 1 кэш-линия L1 (512 бит)
+    pub potentials: [i16; SHARD_SIZE],
+    pub thresholds: [i16; SHARD_SIZE],
+    pub last_ts: [u32; SHARD_SIZE],
+    pub last_spike_ts: [u32; SHARD_SIZE],
+    pub is_inhibitory: [u8; SHARD_SIZE],
+    pub spike_bitmap: [u64; SHARD_SIZE / 64],
 }
 
 impl Avx2NeuronBank {
@@ -246,20 +244,6 @@ impl Avx2NeuronBank {
     #[inline(always)]
     pub fn record_spike_bit(&mut self, local_idx: usize) {
         self.spike_bitmap[local_idx >> 6] |= 1u64 << (local_idx & 63);
-    }
-
-    /// Извлекает индекс следующего выстрелившего нейрона за 1 такт CPU (tzcnt + blsr)
-    #[inline(always)]
-    pub fn take_next_fired(&mut self) -> Option<usize> {
-        for word_idx in 0..(SHARD_SIZE / 64) {
-            let word = self.spike_bitmap[word_idx];
-            if word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                self.spike_bitmap[word_idx] = word & (word - 1);
-                return Some((word_idx << 6) | bit);
-            }
-        }
-        None
     }
 
     /// Аппаратный 256-битный AVX2 свип по всем 512 нейронам (1024 байта на массив)
@@ -301,10 +285,10 @@ impl Avx2NeuronBank {
                 "jne 2b",
 
                 "vmovdqu ymm0, [{save}]",
-                "vmovdqu ymm1, [{save} + 32]",
-                "vmovdqu ymm2, [{save} + 64]",
-                "vmovdqu ymm3, [{save} + 96]",
-                "vmovdqu ymm4, [{save} + 128]",
+                "vmovdqu [{save} + 32], ymm1",
+                "vmovdqu [{save} + 64], ymm2",
+                "vmovdqu [{save} + 96], ymm3",
+                "vmovdqu [{save} + 128], ymm4",
                 "vzeroupper",
 
                 save = in(reg) save_ymm.as_mut_ptr(),
@@ -371,15 +355,16 @@ impl Avx2NeuronBank {
 }
 
 // ===================================================================== //
-// 6. SHARD ЯДРА SNN (С ПОДДЕРЖКОЙ СТРУКТУРНОГО СИНАПТОГЕНЕЗА)           //
+// 6. SHARD ЯДРА SNN (SoA-БАНКИ + СКОЛЬЗЯЩИЙ ПРУНИНГ ПО 32 НЕЙРОНАМ)     //
 // ===================================================================== //
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 pub struct NeuronShard {
     pub bank: Avx2NeuronBank,
     pub core_id: usize,
     pub base_neuron_id: u32,
-    pub out_slots: [[OutSynapse; MAX_FAN_OUT]; SHARD_SIZE],
-    pub in_slots: [[InSynapse; MAX_FAN_IN]; SHARD_SIZE],
+    pub prune_cursor: usize,
+    pub out_soa: OutSynapseSoA,
+    pub in_soa: InSynapseSoA,
     pub event_heap: StaticEventMinHeap<EVENT_HEAP_CAP>,
     pub rng: Xorshift64,
     pub synapses_born: u32,
@@ -392,8 +377,9 @@ impl NeuronShard {
             bank: Avx2NeuronBank::new(),
             core_id,
             base_neuron_id: (core_id * SHARD_SIZE) as u32,
-            out_slots: [[OutSynapse::EMPTY; MAX_FAN_OUT]; SHARD_SIZE],
-            in_slots: [[InSynapse::EMPTY; MAX_FAN_IN]; SHARD_SIZE],
+            prune_cursor: 0,
+            out_soa: OutSynapseSoA::new(),
+            in_soa: InSynapseSoA::new(),
             event_heap: StaticEventMinHeap::new(),
             rng: Xorshift64::new(0x1337_CAFE_BABE_0001u64 ^ ((core_id as u64) << 32)),
             synapses_born: 0,
@@ -421,16 +407,13 @@ impl NeuronShard {
         let mag = weight.unsigned_abs().max(1) as i8;
         let signed_w = sign * mag;
 
-        for slot in &mut self.out_slots[src_local] {
-            if !slot.is_occupied() {
-                *slot = OutSynapse {
-                    target_global: dst_global,
-                    weight: signed_w,
-                    delay: delay.max(1),
-                    active: 1,
-                    _pad: 0,
-                    acc: signed_w as i16 * FP_ONE as i16,
-                };
+        for slot in 0..MAX_FAN_OUT {
+            if self.out_soa.target_global[src_local][slot] == u32::MAX {
+                self.out_soa.target_global[src_local][slot] = dst_global;
+                self.out_soa.weight[src_local][slot] = signed_w;
+                self.out_soa.delay[src_local][slot] = delay.max(1);
+                self.out_soa.active[src_local][slot] = 1;
+                self.out_soa.acc[src_local][slot] = (signed_w as i16) * (FP_ONE as i16);
                 return true;
             }
         }
@@ -439,22 +422,19 @@ impl NeuronShard {
 
     #[inline(always)]
     pub fn register_incoming(&mut self, dst_local: usize, pre_global: u32, weight: i8) -> bool {
-        for slot in &mut self.in_slots[dst_local] {
-            if slot.is_occupied() && slot.pre_global == pre_global {
-                slot.weight = weight;
-                slot.active = 1;
+        for slot in 0..MAX_FAN_IN {
+            if self.in_soa.pre_global[dst_local][slot] == pre_global {
+                self.in_soa.weight[dst_local][slot] = weight;
+                self.in_soa.active[dst_local][slot] = 1;
                 return true;
             }
         }
-        for slot in &mut self.in_slots[dst_local] {
-            if !slot.is_occupied() {
-                *slot = InSynapse {
-                    pre_global,
-                    weight,
-                    active: 1,
-                    _pad: [0; 2],
-                    acc: weight as i16 * FP_ONE as i16,
-                };
+        for slot in 0..MAX_FAN_IN {
+            if self.in_soa.pre_global[dst_local][slot] == u32::MAX {
+                self.in_soa.pre_global[dst_local][slot] = pre_global;
+                self.in_soa.weight[dst_local][slot] = weight;
+                self.in_soa.active[dst_local][slot] = 1;
+                self.in_soa.acc[dst_local][slot] = (weight as i16) * (FP_ONE as i16);
                 return true;
             }
         }
@@ -489,26 +469,32 @@ impl NeuronShard {
             }
         }
 
-        let slots = &self.out_slots[local_idx];
-        for syn in slots {
-            if syn.is_occupied() && syn.active != 0 && syn.weight != 0 {
-                let dst_core = (syn.target_global as usize) / SHARD_SIZE;
+        // Читаем только горячие массивы SoA без подгрузки холодного `acc` в кэш
+        let targets = &self.out_soa.target_global[local_idx];
+        let actives = &self.out_soa.active[local_idx];
+        let weights = &self.out_soa.weight[local_idx];
+        let delays = &self.out_soa.delay[local_idx];
+
+        for slot in 0..MAX_FAN_OUT {
+            let dst_global = targets[slot];
+            if dst_global != u32::MAX && actives[slot] != 0 && weights[slot] != 0 {
+                let dst_core = (dst_global as usize) / SHARD_SIZE;
                 if dst_core == self.core_id {
                     let pkt = SpikePacket {
-                        timestamp: ts + (syn.delay as u32),
+                        timestamp: ts + (delays[slot] as u32),
                         src_global,
-                        dst_global: syn.target_global,
-                        weight: syn.weight,
+                        dst_global,
+                        weight: weights[slot],
                         _pad: [0; 3],
                     };
                     let _ = self.event_heap.push(pkt);
                 } else if dst_core < snn_cores {
-                    let delay = (syn.delay as u32).max(INTER_CORE_DELAY);
+                    let delay = (delays[slot] as u32).max(INTER_CORE_DELAY);
                     let pkt = SpikePacket {
                         timestamp: ts + delay,
                         src_global,
-                        dst_global: syn.target_global,
-                        weight: syn.weight,
+                        dst_global,
+                        weight: weights[slot],
                         _pad: [0; 3],
                     };
                     let _ = SPIKE_MATRIX[self.core_id][dst_core].push(pkt);
@@ -530,13 +516,13 @@ impl NeuronShard {
             }
             while let Some(wsync) = WEIGHT_SYNC_MATRIX[src_core][self.core_id].pop() {
                 let src_local = (wsync.src_global as usize) % SHARD_SIZE;
-                for slot in &mut self.out_slots[src_local] {
-                    if slot.is_occupied() && slot.target_global == wsync.dst_global {
+                for slot in 0..MAX_FAN_OUT {
+                    if self.out_soa.target_global[src_local][slot] == wsync.dst_global {
                         if wsync.new_weight == 0 {
-                            *slot = OutSynapse::EMPTY;
+                            self.out_soa.clear_slot(src_local, slot);
                         } else {
-                            slot.weight = wsync.new_weight;
-                            slot.active = 1;
+                            self.out_soa.weight[src_local][slot] = wsync.new_weight;
+                            self.out_soa.active[src_local][slot] = 1;
                         }
                         break;
                     }
@@ -552,12 +538,11 @@ impl NeuronShard {
         }
         let post_sign = self.sign_for_neuron(post_local);
 
-        for idx in 0..MAX_FAN_IN {
-            let syn = &mut self.in_slots[post_local][idx];
-            if !syn.is_occupied() {
+        for slot in 0..MAX_FAN_IN {
+            let pre_global = self.in_soa.pre_global[post_local][slot];
+            if pre_global == u32::MAX {
                 continue;
             }
-            let pre_global = syn.pre_global;
             let pre_core = (pre_global as usize) / SHARD_SIZE;
             let pre_local = (pre_global as usize) % SHARD_SIZE;
 
@@ -571,57 +556,82 @@ impl NeuronShard {
                 let pre_sign: i8 = if pre_local < EXCITATORY_COUNT { 1 } else { -1 };
                 let elig: i16 = if pre_sign > 0 && post_sign > 0 { 1 } else { -1 };
                 let delta_acc: i16 = elig * (reward as i16) * 64;
-                syn.acc = (syn.acc + delta_acc).clamp(-ACC_LIMIT, ACC_LIMIT);
 
-                if syn.acc.abs() >= THRESH_ACTIVE {
-                    syn.active = 1;
-                    let mag = ((syn.acc.abs() >> 8) as i8).clamp(1, 3);
+                let new_acc = (self.in_soa.acc[post_local][slot] + delta_acc)
+                    .clamp(-ACC_LIMIT, ACC_LIMIT);
+                self.in_soa.acc[post_local][slot] = new_acc;
+
+                if new_acc.abs() >= THRESH_ACTIVE {
+                    self.in_soa.active[post_local][slot] = 1;
+                    let mag = ((new_acc.abs() >> 8) as i8).clamp(1, 3);
                     let new_w = pre_sign * mag;
-                    if new_w != syn.weight {
-                        syn.weight = new_w;
+                    if new_w != self.in_soa.weight[post_local][slot] {
+                        self.in_soa.weight[post_local][slot] = new_w;
                         self.sync_weight_to_pre(pre_global, post_local, new_w, snn_cores);
                     }
-                } else if syn.acc.abs() < THRESH_PRUNE {
-                    syn.active = 0;
+                } else if new_acc.abs() < THRESH_PRUNE {
+                    self.in_soa.active[post_local][slot] = 0;
                 }
             }
         }
     }
 
     pub fn try_synaptogenesis(&mut self, ts: u32, snn_cores: usize) {
-        let src_local = (self.rng.next_u32() as usize) & (SHARD_SIZE - 1);
-        let sign = self.sign_for_neuron(src_local);
+        // 1. СКОЛЬЗЯЩИЙ ПРУНИНГ: сканируем окно из PRUNE_WINDOW_SIZE (32) нейронов подряд
+        let window_start = self.prune_cursor;
+        for offset in 0..PRUNE_WINDOW_SIZE {
+            let n_idx = (window_start + offset) & (SHARD_SIZE - 1);
+            let n_sign = self.sign_for_neuron(n_idx) as i16;
 
-        for slot in &mut self.out_slots[src_local] {
-            if slot.is_occupied() {
-                if slot.active == 0 {
-                    slot.acc -= sign as i16 * 28;
-                    if slot.acc.abs() < THRESH_DEATH {
-                        let dead_dst = slot.target_global;
-                        *slot = OutSynapse::EMPTY;
+            for slot in 0..MAX_FAN_OUT {
+                let dst_global = self.out_soa.target_global[n_idx][slot];
+                if dst_global == u32::MAX {
+                    continue;
+                }
+
+                if self.out_soa.active[n_idx][slot] == 0 {
+                    let next_acc = (self.out_soa.acc[n_idx][slot] - n_sign * 28)
+                        .clamp(-ACC_LIMIT, ACC_LIMIT);
+                    self.out_soa.acc[n_idx][slot] = next_acc;
+
+                    if next_acc.abs() < THRESH_DEATH {
+                        self.out_soa.clear_slot(n_idx, slot);
                         self.synapses_died += 1;
                         crate::argon_core::TOTAL_SYN_DIED.fetch_add(1, Ordering::Relaxed);
                         let _ = TELEMETRY_QUEUES[self.core_id].push(TelemetryEvent {
                             sim_ts: ts,
                             core_id: self.core_id as u16,
                             kind: 3,
-                            arg0: self.base_neuron_id + src_local as u32,
-                            arg1: dead_dst,
+                            arg0: self.base_neuron_id + (n_idx as u32),
+                            arg1: dst_global,
                             value: -1,
                         });
                     }
                 } else {
-                    slot.acc = (slot.acc - sign as i16 * 10).clamp(-ACC_LIMIT, ACC_LIMIT);
-                    if slot.acc.abs() < THRESH_PRUNE {
-                        slot.active = 0;
+                    let next_acc = (self.out_soa.acc[n_idx][slot] - n_sign * 10)
+                        .clamp(-ACC_LIMIT, ACC_LIMIT);
+                    self.out_soa.acc[n_idx][slot] = next_acc;
+
+                    if next_acc.abs() < THRESH_PRUNE {
+                        self.out_soa.active[n_idx][slot] = 0;
                     }
                 }
             }
         }
+        self.prune_cursor = (window_start + PRUNE_WINDOW_SIZE) & (SHARD_SIZE - 1);
 
-        let free_idx = self.out_slots[src_local]
-            .iter()
-            .position(|s| !s.is_occupied());
+        // 2. СИНАПТОГЕНЕЗ: рождение нового прото-синапса для случайного нейрона
+        let src_local = (self.rng.next_u32() as usize) & (SHARD_SIZE - 1);
+        let sign = self.sign_for_neuron(src_local);
+
+        let mut free_idx = None;
+        for slot in 0..MAX_FAN_OUT {
+            if self.out_soa.target_global[src_local][slot] == u32::MAX {
+                free_idx = Some(slot);
+                break;
+            }
+        }
+
         if let Some(idx) = free_idx {
             let target_core = if snn_cores > 1 && (self.rng.next_u32() & 1) == 0 {
                 (self.core_id + 1 + (self.rng.next_u32() as usize % (snn_cores - 1))) % snn_cores
@@ -634,22 +644,19 @@ impl NeuronShard {
             }
             let dst_global = (target_core * SHARD_SIZE + dst_local) as u32;
 
-            if self.out_slots[src_local]
-                .iter()
-                .any(|s| s.is_occupied() && s.target_global == dst_global)
-            {
-                return;
+            for slot in 0..MAX_FAN_OUT {
+                if self.out_soa.target_global[src_local][slot] == dst_global {
+                    return;
+                }
             }
 
             let init_w = sign * 1;
-            self.out_slots[src_local][idx] = OutSynapse {
-                target_global: dst_global,
-                weight: init_w,
-                delay: if target_core == self.core_id { 1 } else { 2 },
-                active: 1,
-                _pad: 0,
-                acc: (sign as i16) * (THRESH_ACTIVE - 40),
-            };
+            self.out_soa.target_global[src_local][idx] = dst_global;
+            self.out_soa.weight[src_local][idx] = init_w;
+            self.out_soa.delay[src_local][idx] = if target_core == self.core_id { 1 } else { 2 };
+            self.out_soa.active[src_local][idx] = 1;
+            self.out_soa.acc[src_local][idx] = (sign as i16) * (THRESH_ACTIVE - 40);
+
             self.synapses_born += 1;
             crate::argon_core::TOTAL_SYN_BORN.fetch_add(1, Ordering::Relaxed);
 
@@ -657,7 +664,7 @@ impl NeuronShard {
                 sim_ts: ts,
                 core_id: self.core_id as u16,
                 kind: 2,
-                arg0: self.base_neuron_id + src_local as u32,
+                arg0: self.base_neuron_id + (src_local as u32),
                 arg1: dst_global,
                 value: init_w as i32,
             });
@@ -676,10 +683,10 @@ impl NeuronShard {
         let dst_global = self.base_neuron_id + (post_local as u32);
         if pre_core == self.core_id {
             let pre_local = (pre_global as usize) % SHARD_SIZE;
-            for slot in &mut self.out_slots[pre_local] {
-                if slot.is_occupied() && slot.target_global == dst_global {
-                    slot.weight = new_weight;
-                    slot.active = 1;
+            for slot in 0..MAX_FAN_OUT {
+                if self.out_soa.target_global[pre_local][slot] == dst_global {
+                    self.out_soa.weight[pre_local][slot] = new_weight;
+                    self.out_soa.active[pre_local][slot] = 1;
                     break;
                 }
             }
