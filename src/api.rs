@@ -28,6 +28,10 @@ const THRESH_ACTIVE: i16 = 358;         // ±1.4 (созревание прот�
 const THRESH_PRUNE: i16 = 210;          // ±0.82 (строгая деактивация без подкрепления)
 const THRESH_DEATH: i16 = 140;          // ±0.55 (отмирание и удаление слота синапса)
 
+// Шаги фоновой деградации за один проход скользящего окна (каждые 64 тика)
+const DECAY_ACTIVE_STEP: i16 = 45;      // активный прото-синапс затухает за ~3 круга (~192 тика)
+const DECAY_INACTIVE_STEP: i16 = 80;    // неактивный синапс удаляется за 1 круг (64 тика)
+
 // Параметры гомеостаза (Intrinsic Plasticity / Адаптивный порог)
 const BASE_THRESHOLD: i16 = 3 * FP_ONE as i16; // 768 (3.0)
 const MIN_THRESHOLD: i16 = 2 * FP_ONE as i16;  // 512 (2.0 — максимальная возбудимость)
@@ -413,7 +417,8 @@ impl NeuronShard {
                 self.out_soa.weight[src_local][slot] = signed_w;
                 self.out_soa.delay[src_local][slot] = delay.max(1);
                 self.out_soa.active[src_local][slot] = 1;
-                self.out_soa.acc[src_local][slot] = (signed_w as i16) * (FP_ONE as i16);
+                // Врожденным рефлекторным связям задаем максимальный запас прочности ACC_LIMIT (768)
+                self.out_soa.acc[src_local][slot] = (sign as i16) * ACC_LIMIT;
                 return true;
             }
         }
@@ -523,6 +528,11 @@ impl NeuronShard {
                         } else {
                             self.out_soa.weight[src_local][slot] = wsync.new_weight;
                             self.out_soa.active[src_local][slot] = 1;
+                            // Подкрепление от R-STDP восстанавливает аккумулятор связи
+                            let sign = self.sign_for_neuron(src_local) as i16;
+                            self.out_soa.acc[src_local][slot] =
+                                (self.out_soa.acc[src_local][slot] + sign * 128)
+                                    .clamp(-ACC_LIMIT, ACC_LIMIT);
                         }
                         break;
                     }
@@ -577,7 +587,7 @@ impl NeuronShard {
     }
 
     pub fn try_synaptogenesis(&mut self, ts: u32, snn_cores: usize) {
-        // 1. СКОЛЬЗЯЩИЙ ПРУНИНГ: сканируем окно из PRUNE_WINDOW_SIZE (32) нейронов подряд
+        // 1. УСКОРЕННЫЙ СКОЛЬЗЯЩИЙ ПРУНИНГ: сканируем окно из PRUNE_WINDOW_SIZE (32) нейронов подряд
         let window_start = self.prune_cursor;
         for offset in 0..PRUNE_WINDOW_SIZE {
             let n_idx = (window_start + offset) & (SHARD_SIZE - 1);
@@ -590,7 +600,7 @@ impl NeuronShard {
                 }
 
                 if self.out_soa.active[n_idx][slot] == 0 {
-                    let next_acc = (self.out_soa.acc[n_idx][slot] - n_sign * 28)
+                    let next_acc = (self.out_soa.acc[n_idx][slot] - n_sign * DECAY_INACTIVE_STEP)
                         .clamp(-ACC_LIMIT, ACC_LIMIT);
                     self.out_soa.acc[n_idx][slot] = next_acc;
 
@@ -608,7 +618,7 @@ impl NeuronShard {
                         });
                     }
                 } else {
-                    let next_acc = (self.out_soa.acc[n_idx][slot] - n_sign * 10)
+                    let next_acc = (self.out_soa.acc[n_idx][slot] - n_sign * DECAY_ACTIVE_STEP)
                         .clamp(-ACC_LIMIT, ACC_LIMIT);
                     self.out_soa.acc[n_idx][slot] = next_acc;
 
@@ -687,6 +697,10 @@ impl NeuronShard {
                 if self.out_soa.target_global[pre_local][slot] == dst_global {
                     self.out_soa.weight[pre_local][slot] = new_weight;
                     self.out_soa.active[pre_local][slot] = 1;
+                    let sign = self.sign_for_neuron(pre_local) as i16;
+                    self.out_soa.acc[pre_local][slot] =
+                        (self.out_soa.acc[pre_local][slot] + sign * 128)
+                            .clamp(-ACC_LIMIT, ACC_LIMIT);
                     break;
                 }
             }
