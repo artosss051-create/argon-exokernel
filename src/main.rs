@@ -399,15 +399,19 @@ unsafe extern "C" fn _start() -> ! {
         TOTAL_CORES.store(1, Ordering::Release);
     }
 
-    let snn_cores = if total_cpus >= 2 { total_cpus - 1 } else { 1 };
+        let snn_cores = if total_cpus >= 2 { total_cpus - 1 } else { 1 };
     kprintln!(
-
+        "[BOOT] Изолированных SNN-ядер: {} (AVX2 + CLI) | Ядро среды/IO: {}",
+        snn_cores,
+        if total_cpus >= 2 { total_cpus - 1 } else { 0 }
+    );
 
     TSC_ZERO.store(read_tsc(), Ordering::Release);
     START_SIMULATION.store(true, Ordering::Release);
 
     run_isolated_snn_worker(bsp_idx, snn_cores);
 }
+
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
