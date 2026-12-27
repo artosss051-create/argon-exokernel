@@ -67,30 +67,28 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
             break;
         }
 
-        for c in 0..snn_cores {
+        
+                            for c in 0..snn_cores {
             while let Some(ev) = TELEMETRY_QUEUES[c].pop() {
                 match ev.kind {
                     1 => logged_spikes += 1,
-                    2 => {
-                                      match ev.kind {
-                  1 => logged_spikes += 1,
-                  2 => born_count += 1,
-                  3 => died_count += 1,
-                  4 => {
-                      if ev.sim_ts % 50 == 0 {
-                          kprintln!(
-                              "   [HOMEO] t={:03} Core #{} ср. порог={}",
-                              ev.sim_ts,
-                              ev.core_id,
-                              ev.value
-                          );
-                      }
-                  }
-                  _ => {}
-              }
-
+                    2 => born_count += 1,
+                    3 => died_count += 1,
+                    4 => {
+                        if ev.sim_ts % 50 == 0 {
+                            kprintln!(
+                                "   [HOMEO] t={:03} Core #{} ср. порог={}",
+                                ev.sim_ts,
+                                ev.core_id,
+                                ev.value
+                            );
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
+
 
         core::hint::spin_loop();
     }
