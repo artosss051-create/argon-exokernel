@@ -13,10 +13,11 @@ pub const QUEUE_CAP: usize = 128;
 pub const CTRL_QUEUE_CAP: usize = 64;
 pub const LOG_QUEUE_CAP: usize = 128;
 
-pub const TARGET_TICK_NS: u64 = 5_000_000; // 5 мс на один тик (оптимально для QEMU TCG)
-pub const INTER_CORE_DELAY: u32 = 2;
+pub const TARGET_TICK_NS: u64 = 500_000;     // 0.5 мс (500 тактов пройдут за 0.25 сек)
+pub const SIM_DURATION_TICKS: u32 = 500;     // Длинный прогон обучения: 500 тактов
 pub const LOOKAHEAD_WINDOW: u32 = 4;
-pub const SIM_DURATION_TICKS: u32 = 50;
+pub const INTER_CORE_DELAY: u32 = 1;
+
 
 // ===================================================================== //
 // 2. АППАРАТНАЯ ИЗОЛЯЦИЯ ЯДРА И ВКЛЮЧЕНИЕ AVX2 (CR0 / CR4 / XCR0)       //
