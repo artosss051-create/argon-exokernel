@@ -4,26 +4,28 @@
 mod api;
 mod argon_core;
 
+use core::arch::asm;
 use core::sync::atomic::Ordering;
 use limine::BaseRevision;
-use limine::mp::{Cpu, Request as MpRequest};
-use limine::request::{RequestsEndMarker, RequestsStartMarker};
+use limine::mp::Cpu;
+use limine::request::{MpRequest, RequestsEndMarker, RequestsStartMarker};
 
 use crate::api::{
     MOTOR_LEFT_SPIKES, MOTOR_RIGHT_SPIKES, NeuronShard, REWARD, SENSOR_LEFT_DRIVE,
     SENSOR_RIGHT_DRIVE, SHARD_SIZE, SHARDS, SYNAPTOGENESIS_PERIOD,
 };
 use crate::argon_core::{
-    CORE_LOCAL_TS, FINISHED_SNN_CORES, LOOKAHEAD_WINDOW, ONLINE_CORES, SIM_DURATION_TICKS,
-    START_SIMULATION, TARGET_TICK_NS, TELEMETRY_QUEUES, TOTAL_CORES, TOTAL_ELAPSED_TSC,
-    TOTAL_SPIKES, TOTAL_SYN_BORN, TOTAL_SYN_DIED, TSC_HZ, TSC_PER_TICK, TSC_ZERO,
-    TelemetryEvent, calibrate_tsc_hz, compute_gvt, current_sim_ts, idle_loop,
+    CORE_LOCAL_TS, FINISHED_SNN_CORES, LOOKAHEAD_WINDOW, MAX_CORES, ONLINE_CORES,
+    SIM_DURATION_TICKS, START_SIMULATION, TARGET_TICK_NS, TELEMETRY_QUEUES, TOTAL_CORES,
+    TOTAL_ELAPSED_TSC, TOTAL_SPIKES, TOTAL_SYN_BORN, TOTAL_SYN_DIED, TSC_HZ, TSC_PER_TICK,
+    TSC_ZERO, TelemetryEvent, calibrate_tsc_hz, compute_gvt, current_sim_ts, idle_loop,
     isolate_and_enable_simd, read_tsc,
 };
 
 // ===================================================================== //
 // 1. LIMINE BOOTLOADER REQUESTS                                         //
 // ===================================================================== //
+
 #[used]
 #[unsafe(link_section = ".requests")]
 static BASE_REVISION: BaseRevision = BaseRevision::new();
