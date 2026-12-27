@@ -152,6 +152,7 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
 
             if angle.abs() > 90 {
                 angle = if angle > 0 { -15 } else { 15 };
+
                 angular_vel = 0;
             }
         }
