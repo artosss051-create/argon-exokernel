@@ -96,13 +96,13 @@ impl SerialPort {
 
 impl Write for SerialPort {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for b in s.bytes() {
-            if b == b'
-' {
-                self.write_byte(b'');
+                for b in s.bytes() {
+            if b == b'\n' {
+                self.write_byte(b'\r');
             }
             self.write_byte(b);
         }
+
         Ok(())
     }
 }
