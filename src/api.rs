@@ -1,4 +1,3 @@
-use core::arch::x86_64::*;
 use core::sync::atomic::{AtomicI8, AtomicUsize, Ordering};
 
 use crate::argon_core::{
@@ -195,27 +194,63 @@ impl Avx2NeuronBank {
         }
     }
 
-    #[target_feature(enable = "avx2")]
     pub unsafe fn avx2_homeostasis_and_decay_sweep(&mut self, current_ts: u32) {
-        let step_down = _mm256_set1_epi16(HOMEOSTASIS_DOWN_STEP);
-        let min_thresh = _mm256_set1_epi16(MIN_THRESHOLD);
-        let zero = _mm256_setzero_si256();
-        let decay_factor = _mm256_set1_epi16(30080);
+        #[repr(C, align(32))]
+        struct Align32([i16; 16]);
 
-        for chunk in 0..(SHARD_SIZE / 16) {
-            let offset = chunk * 16;
+        static STEP_DOWN: Align32 = Align32([HOMEOSTASIS_DOWN_STEP; 16]);
+        static MIN_THRESH: Align32 = Align32([MIN_THRESHOLD; 16]);
+        static DECAY_FACTOR: Align32 = Align32([30080; 16]);
 
-            let thr_ptr = self.thresholds.as_mut_ptr().add(offset) as *mut __m256i;
-            let thr_vec = _mm256_load_si256(thr_ptr);
-            let relaxed_thr = _mm256_max_epi16(_mm256_subs_epi16(thr_vec, step_down), min_thresh);
-            _mm256_store_si256(thr_ptr, relaxed_thr);
+        let mut save_ymm = [0u8; 192]; // 6 * 32 байта (ymm0..ymm5)
 
-            let pot_ptr = self.potentials.as_mut_ptr().add(offset) as *mut __m256i;
-            let pot_vec = _mm256_load_si256(pot_ptr);
-            let pos_mask = _mm256_cmpgt_epi16(pot_vec, zero);
-            let decayed_pos = _mm256_mulhrs_epi16(pot_vec, decay_factor);
-            let new_pot = _mm256_and_si256(decayed_pos, pos_mask);
-            _mm256_store_si256(pot_ptr, new_pot);
+        unsafe {
+            core::arch::asm!(
+                // 1. Сохраняем ymm0..ymm5 один раз
+                "vmovdqu [{save}], ymm0",
+                "vmovdqu [{save} + 32], ymm1",
+                "vmovdqu [{save} + 64], ymm2",
+                "vmovdqu [{save} + 96], ymm3",
+                "vmovdqu [{save} + 128], ymm4",
+                "vmovdqu [{save} + 160], ymm5",
+
+                // 2. Загружаем константы в регистры один раз
+                "vmovdqa ymm3, [{step}]",
+                "vmovdqa ymm4, [{min_t}]",
+                "vmovdqa ymm5, [{decay}]",
+                "vpxor ymm2, ymm2, ymm2",
+
+                // 3. Обрабатываем все 128 байт (4 * 32 байта) за один проход
+                ".irp off, 0, 32, 64, 96",
+                    "vmovdqa ymm0, [{thr} + \\off]",
+                    "vpsubsw ymm0, ymm0, ymm3",
+                    "vpmaxsw ymm0, ymm0, ymm4",
+                    "vmovdqa [{thr} + \\off], ymm0",
+
+                    "vmovdqa ymm1, [{pot} + \\off]",
+                    "vpcmpgtw ymm0, ymm1, ymm2",
+                    "vpmulhrsw ymm1, ymm1, ymm5",
+                    "vpand ymm1, ymm1, ymm0",
+                    "vmovdqa [{pot} + \\off], ymm1",
+                ".endr",
+
+                // 4. Восстанавливаем регистры один раз
+                "vmovdqu ymm0, [{save}]",
+                "vmovdqu ymm1, [{save} + 32]",
+                "vmovdqu ymm2, [{save} + 64]",
+                "vmovdqu ymm3, [{save} + 96]",
+                "vmovdqu ymm4, [{save} + 128]",
+                "vmovdqu ymm5, [{save} + 160]",
+                "vzeroupper",
+
+                save = in(reg) save_ymm.as_mut_ptr(),
+                thr = in(reg) self.thresholds.as_mut_ptr(),
+                pot = in(reg) self.potentials.as_mut_ptr(),
+                step = in(reg) STEP_DOWN.0.as_ptr(),
+                min_t = in(reg) MIN_THRESH.0.as_ptr(),
+                decay = in(reg) DECAY_FACTOR.0.as_ptr(),
+                options(nostack, preserves_flags)
+            );
         }
 
         for ts in &mut self.last_ts {
@@ -300,10 +335,11 @@ impl InSynapse {
     };
 }
 
+#[repr(C, align(32))]
 pub struct NeuronShard {
+    pub bank: Avx2NeuronBank, // Смещение 0 (гарантированное выравнивание 32 байта)
     pub core_id: usize,
     pub base_neuron_id: u32,
-    pub bank: Avx2NeuronBank,
     pub out_slots: [[OutSynapse; MAX_FAN_OUT]; SHARD_SIZE],
     pub in_slots: [[InSynapse; MAX_FAN_IN]; SHARD_SIZE],
     pub event_heap: StaticEventMinHeap<EVENT_HEAP_CAP>,
@@ -315,9 +351,9 @@ pub struct NeuronShard {
 impl NeuronShard {
     pub const fn new(core_id: usize) -> Self {
         Self {
+            bank: Avx2NeuronBank::new(),
             core_id,
             base_neuron_id: (core_id * SHARD_SIZE) as u32,
-            bank: Avx2NeuronBank::new(),
             out_slots: [[OutSynapse::EMPTY; MAX_FAN_OUT]; SHARD_SIZE],
             in_slots: [[InSynapse::EMPTY; MAX_FAN_IN]; SHARD_SIZE],
             event_heap: StaticEventMinHeap::new(),
