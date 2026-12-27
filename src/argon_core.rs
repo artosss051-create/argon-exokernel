@@ -242,7 +242,8 @@ impl<T: Copy, const N: usize> SpscRing<T, N> {
             _pad1: [0; 60],
             tail: AtomicU32::new(0),
             _pad2: [0; 60],
-            buf: [const { core::cell::UnsafeCell::new(zero) }; N],
+                     buf: unsafe { core::mem::zeroed() },
+
         }
     }
 
