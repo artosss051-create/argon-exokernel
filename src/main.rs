@@ -72,87 +72,23 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
                 match ev.kind {
                     1 => logged_spikes += 1,
                     2 => {
-                        born_count += 1;
-                        kprintln!(
-                            "   [SYN+] t={:02} Core #{} рождён синапс: #{} -> #{}",
-                            ev.sim_ts,
-                            ev.core_id,
-                            ev.value,
-                            ev.neuron_id
-                        );
-                    }
-                    3 => {
-                        died_count += 1;
-                        kprintln!(
-                            "   [SYN-] t={:02} Core #{} умер синапс: #{} -> #{}",
-                            ev.sim_ts,
-                            ev.core_id,
-                            ev.value,
-                            ev.neuron_id
-                        );
-                    }
-                    4 => {
-                        kprintln!(
-                            "   [HOMEO] t={:02} Core #{} ср. порог={}",
-                            ev.sim_ts,
-                            ev.core_id,
-                            ev.value
-                        );
-                    }
-                    _ => {}
-                }
-            }
-        }
+                                      match ev.kind {
+                  1 => logged_spikes += 1,
+                  2 => born_count += 1,
+                  3 => died_count += 1,
+                  4 => {
+                      if ev.sim_ts % 50 == 0 {
+                          kprintln!(
+                              "   [HOMEO] t={:03} Core #{} ср. порог={}",
+                              ev.sim_ts,
+                              ev.core_id,
+                              ev.value
+                          );
+                      }
+                  }
+                  _ => {}
+              }
 
-        if now_ts != last_env_ts {
-            last_env_ts = now_ts;
-
-                                    let left_act = MOTOR_LEFT_SPIKES.swap(0, Ordering::AcqRel) as i32;
-            let right_act = MOTOR_RIGHT_SPIKES.swap(0, Ordering::AcqRel) as i32;
-            let force = (right_act - left_act) * 2;
-
-            angular_vel += (angle / 16) - force;
-            angle += angular_vel;
-
-            let pred_angle = angle + angular_vel * 2;
-            let r = if (pred_angle > 0 && force > 0) || (pred_angle < 0 && force < 0) {
-                1
-            } else if force != 0 {
-                -1
-            } else {
-                0
-            };
-            REWARD.store(r, Ordering::Release);
-
-            if pred_angle < -2 {
-                SENSOR_LEFT_DRIVE.store(3, Ordering::Release);
-                SENSOR_RIGHT_DRIVE.store(0, Ordering::Release);
-            } else if pred_angle > 2 {
-                SENSOR_LEFT_DRIVE.store(0, Ordering::Release);
-                SENSOR_RIGHT_DRIVE.store(3, Ordering::Release);
-            } else {
-                SENSOR_LEFT_DRIVE.store(1, Ordering::Release);
-                SENSOR_RIGHT_DRIVE.store(1, Ordering::Release);
-            }
-
-            
-
-
-            if now_ts % 10 == 0 {
-                kprintln!(
-                    "[TSC t={:02}] Угол={:+3}, Скор={:+3} | Моторы(L={}, R={}) | Reward={:+2}",
-                    now_ts,
-                    angle,
-                    angular_vel,
-                    left_act,
-                    right_act,
-                    r
-                );
-            }
-
-            if angle.abs() > 90 {
-                angle = if angle > 0 { -15 } else { 15 };
-                angular_vel = 0;
             }
         }
 
@@ -272,41 +208,46 @@ fn run_isolated_snn_worker(core_idx: usize, snn_cores: usize) -> ! {
 
         shard.drain_weight_updates(snn_cores);
 
-        if raw_ts != last_tick {
-            last_tick = raw_ts;
-
-            unsafe {
-                shard.bank.avx2_homeostasis_and_decay_sweep(raw_ts);
-            }
-
-            if raw_ts > 0 && raw_ts % 10 == 0 {
-                let sum: i32 = shard.bank.thresholds.iter().map(|&t| t as i32).sum();
-                let avg_thresh = sum / (SHARD_SIZE as i32);
-                let _ = TELEMETRY_QUEUES[core_idx].push(TelemetryEvent {
-                    sim_ts: raw_ts,
-                    core_id: core_idx as u8,
-                    kind: 4, // HomeostasisThresh
-                    neuron_id: 0,
-                    value: avg_thresh,
-                    _pad: [0; 4],
-                });
-            }
-
-            if raw_ts > 0 && raw_ts % SYNAPTOGENESIS_PERIOD == 0 {
-                shard.run_structural_synaptogenesis(raw_ts, snn_cores, reward);
-            }
-
             if core_idx == 0 {
-                let s_left = SENSOR_LEFT_DRIVE.load(Ordering::Acquire);
-                let s_right = SENSOR_RIGHT_DRIVE.load(Ordering::Acquire);
-                if s_left > 0 {
-                    shard.inject_and_propagate(0, u32::MAX, raw_ts, s_left, snn_cores, reward);
-                }
-                if s_right > 0 {
-                    shard.inject_and_propagate(1, u32::MAX, raw_ts, s_right, snn_cores, reward);
-                }
-            }
+        // Слой 1 (Сенсоры 0, 1) -> Скрытый слой на Core #1 (нейроны 64, 65) + слабый базовый рефлекс
+        shard.set_outgoing(0, 48, 1, 1);
+        shard.set_outgoing(1, 49, 1, 1);
+        shard.set_outgoing(0, 51, 2, 1);
+        shard.set_outgoing(1, 51, 2, 1);
+        shard.set_outgoing(51, 48, -1, 2);
+        shard.set_outgoing(51, 49, -1, 2);
+
+        shard.register_incoming(48, 0, 1);
+        shard.register_incoming(49, 1, 1);
+        shard.register_incoming(48, 51, -1);
+        shard.register_incoming(49, 51, -1);
+
+        if snn_cores > 1 {
+            let core1_base = SHARD_SIZE as u32;
+            shard.set_outgoing(0, core1_base, 2, 1);
+            shard.set_outgoing(1, core1_base + 1, 2, 1);
         }
+    } else if core_idx == 1 {
+        // Слой 2 (Ассоциативный Core #1) -> Слой 3 на Core #2 (нейроны 128, 129) и обратная связь в моторы
+        if snn_cores > 2 {
+            let core2_base = (SHARD_SIZE * 2) as u32;
+            shard.set_outgoing(0, core2_base, 2, 1);
+            shard.set_outgoing(1, core2_base + 1, 2, 1);
+        }
+        shard.set_outgoing(0, 48, 2, 1);
+        shard.set_outgoing(1, 49, 2, 1);
+        shard.set_outgoing(0, (SHARD_SIZE + 51) as u32, 2, 1);
+        shard.set_outgoing(51, 0, -1, 1);
+        shard.set_outgoing(51, 1, -1, 1);
+    } else if core_idx == 2 {
+        // Слой 3 (Глубокий интегратор Core #2) -> Моторы Core #0 (48, 49) и торможение #51
+        shard.set_outgoing(0, 48, 2, 1);
+        shard.set_outgoing(1, 49, 2, 1);
+        shard.set_outgoing(0, (SHARD_SIZE * 2 + 51) as u32, 2, 1);
+        shard.set_outgoing(51, 0, -1, 1);
+        shard.set_outgoing(51, 1, -1, 1);
+    }
+
 
         shard.process_until(raw_ts, snn_cores, reward);
     }
