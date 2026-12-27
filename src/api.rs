@@ -12,20 +12,13 @@ pub const SHARD_SIZE: usize = 64;
 /// 80% возбуждающих (0..50), 20% тормозных интернейронов (51..63)
 pub const EXCITATORY_COUNT: usize = 51;
 
-pub const EVENT_HEAP_CAP: usize = 256;
-pub const MAX_FAN_OUT: usize = 16;
-pub const MAX_FAN_IN: usize = 16;
-pub const SYNAPTOGENESIS_PERIOD: u32 = 8;
-
-// Фиксированная точка Q8.8 (256 = 1.0)
-pub const FP_SHIFT: u32 = 8;
-pub const FP_ONE: i32 = 1 << FP_SHIFT; // 256
+pub const SYNAPTOGENESIS_PERIOD: u32 = 4;
 
 // Пороги R-STDP и структурного синаптогенеза
 const ACC_LIMIT: i16 = 768;             // ±3.0
 const THRESH_ACTIVE: i16 = 358;         // ±1.4 (созревание прото-синапса в рабочий)
-const THRESH_PRUNE: i16 = 102;          // ±0.4 (деактивация)
-const THRESH_DEATH: i16 = 25;           // ±0.1 (полная смерть и удаление слота синапса)
+const THRESH_PRUNE: i16 = 180;          // ±0.7 (деактивация при отсутствии подкрепления)
+const THRESH_DEATH: i16 = 120;          // ±0.47 (отмирание и удаление слота синапса)
 
 // Параметры гомеостаза (Intrinsic Plasticity / Адаптивный порог)
 const BASE_THRESHOLD: i16 = 3 * FP_ONE as i16; // 768 (3.0)
