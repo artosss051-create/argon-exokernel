@@ -111,14 +111,12 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
             let right_act = MOTOR_RIGHT_SPIKES.swap(0, Ordering::AcqRel) as i32;
             let force = (right_act - left_act) * 6;
 
-            let prev_abs_angle = angle.abs();
             angular_vel += (angle / 8) - force;
             angle += angular_vel;
-            let curr_abs_angle = angle.abs();
 
-            let r = if curr_abs_angle < prev_abs_angle {
+            let r = if (angle > 0 && force > 0) || (angle < 0 && force < 0) {
                 1
-            } else if curr_abs_angle > prev_abs_angle {
+            } else if force != 0 {
                 -1
             } else {
                 0
@@ -146,6 +144,11 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
                     right_act,
                     r
                 );
+            }
+
+            if angle.abs() > 90 {
+                angle = if angle > 0 { -15 } else { 15 };
+                angular_vel = 0;
             }
         }
 
@@ -214,13 +217,13 @@ fn run_isolated_snn_worker(core_idx: usize, snn_cores: usize) -> ! {
         shard.set_outgoing(1, 49, 2, 1);
         shard.set_outgoing(0, 51, 2, 1);
         shard.set_outgoing(1, 51, 2, 1);
-        shard.set_outgoing(51, 48, -2, 2);
-        shard.set_outgoing(51, 49, -2, 2);
+        shard.set_outgoing(51, 48, -1, 2);
+        shard.set_outgoing(51, 49, -1, 2);
 
         shard.register_incoming(48, 0, 2);
         shard.register_incoming(49, 1, 2);
-        shard.register_incoming(48, 51, -2);
-        shard.register_incoming(49, 51, -2);
+        shard.register_incoming(48, 51, -1);
+        shard.register_incoming(49, 51, -1);
 
         if snn_cores > 1 {
             let remote_hidden = SHARD_SIZE as u32;
@@ -404,8 +407,7 @@ unsafe extern "C" fn _start() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    kprintln!("
-🚨 [KERNEL PANIC] {}", info);
+    kprintln!("\n🚨 [KERNEL PANIC] {}", info);
     loop {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack));

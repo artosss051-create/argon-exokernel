@@ -202,45 +202,36 @@ impl Avx2NeuronBank {
         static MIN_THRESH: Align32 = Align32([MIN_THRESHOLD; 16]);
         static DECAY_FACTOR: Align32 = Align32([30080; 16]);
 
-        let mut save_ymm = [0u8; 192]; // 6 * 32 байта (ymm0..ymm5)
+        let mut save_ymm = [0u8; 160];
 
         unsafe {
             core::arch::asm!(
-                // 1. Сохраняем ymm0..ymm5 один раз
                 "vmovdqu [{save}], ymm0",
                 "vmovdqu [{save} + 32], ymm1",
                 "vmovdqu [{save} + 64], ymm2",
                 "vmovdqu [{save} + 96], ymm3",
                 "vmovdqu [{save} + 128], ymm4",
-                "vmovdqu [{save} + 160], ymm5",
 
-                // 2. Загружаем константы в регистры один раз
-                "vmovdqa ymm3, [{step}]",
-                "vmovdqa ymm4, [{min_t}]",
-                "vmovdqa ymm5, [{decay}]",
-                "vpxor ymm2, ymm2, ymm2",
+                "vmovdqa ymm2, [{step}]",
+                "vmovdqa ymm3, [{min_t}]",
+                "vmovdqa ymm4, [{decay}]",
 
-                // 3. Обрабатываем все 128 байт (4 * 32 байта) за один проход
                 ".irp off, 0, 32, 64, 96",
                     "vmovdqa ymm0, [{thr} + \\off]",
-                    "vpsubsw ymm0, ymm0, ymm3",
-                    "vpmaxsw ymm0, ymm0, ymm4",
+                    "vpsubsw ymm0, ymm0, ymm2",
+                    "vpmaxsw ymm0, ymm0, ymm3",
                     "vmovdqa [{thr} + \\off], ymm0",
 
                     "vmovdqa ymm1, [{pot} + \\off]",
-                    "vpcmpgtw ymm0, ymm1, ymm2",
-                    "vpmulhrsw ymm1, ymm1, ymm5",
-                    "vpand ymm1, ymm1, ymm0",
+                    "vpmulhrsw ymm1, ymm1, ymm4",
                     "vmovdqa [{pot} + \\off], ymm1",
                 ".endr",
 
-                // 4. Восстанавливаем регистры один раз
                 "vmovdqu ymm0, [{save}]",
                 "vmovdqu ymm1, [{save} + 32]",
                 "vmovdqu ymm2, [{save} + 64]",
                 "vmovdqu ymm3, [{save} + 96]",
                 "vmovdqu ymm4, [{save} + 128]",
-                "vmovdqu ymm5, [{save} + 160]",
                 "vzeroupper",
 
                 save = in(reg) save_ymm.as_mut_ptr(),
@@ -337,7 +328,7 @@ impl InSynapse {
 
 #[repr(C, align(32))]
 pub struct NeuronShard {
-    pub bank: Avx2NeuronBank, // Смещение 0 (гарантированное выравнивание 32 байта)
+    pub bank: Avx2NeuronBank,
     pub core_id: usize,
     pub base_neuron_id: u32,
     pub out_slots: [[OutSynapse; MAX_FAN_OUT]; SHARD_SIZE],
