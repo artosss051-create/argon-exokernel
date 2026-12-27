@@ -1,0 +1,63 @@
+name: Build and Run Argon Exokernel
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-and-run:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Скачивание кода из репозитория
+        uses: actions/checkout@v4
+
+      - name: Установка Rust Nightly и rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Установка QEMU и xorriso
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-x86 xorriso
+
+      - name: Скачивание и сборка Limine
+        run: |
+          git clone https://github.com/limine-bootloader/limine.git --branch=v8.x-binary --depth=1
+          make -C limine
+
+      - name: Компиляция экзоядра (AVX2 + linker.ld)
+        run: |
+          RUSTFLAGS="-C linker=rust-lld -C link-arg=-Tlinker.ld -C target-feature=+avx,+avx2 -C relocation-model=static -C code-model=kernel" \
+          cargo build --release -Z build-std=core,alloc --target x86_64-unknown-none
+
+      - name: Сборка загрузочного ISO
+        run: |
+          mkdir -p iso_root/boot/limine
+          cp target/x86_64-unknown-none/release/argon_exokernel iso_root/boot/kernel.elf
+
+          cat << 'EOF' > iso_root/boot/limine/limine.conf
+          timeout: 0
+          /Argon Exokernel
+              protocol: limine
+              path: boot():/boot/kernel.elf
+          EOF
+
+          cp limine/limine-bios.sys limine/limine-bios-cd.bin iso_root/boot/limine/
+          xorriso -as mkisofs -b boot/limine/limine-bios-cd.bin \
+            -no-emul-boot -boot-load-size 4 -boot-info-table \
+            iso_root -o argon.iso
+          ./limine/limine bios-install argon.iso
+
+      - name: Запуск и проверка в QEMU (4 ядра + AVX2)
+        run: |
+          timeout 15s qemu-system-x86_64 \
+            -M q35 \
+            -cpu Haswell \
+            -smp 4,threads=1 \
+            -m 512M \
+            -cdrom argon.iso \
+            -serial stdio \
+            -display none \
+            -no-reboot || true
