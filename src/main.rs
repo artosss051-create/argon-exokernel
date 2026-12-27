@@ -385,24 +385,13 @@ unsafe extern "C" fn _start() -> ! {
         assert!(total_cpus <= MAX_CORES, "Слишком много ядер для матриц SPSC!");
         TOTAL_CORES.store(total_cpus, Ordering::Release);
 
-        for cpu in cpus {
+                for cpu in cpus {
             if cpu.id == mp_response.bsp_lapic_id() {
                 continue;
             }
-            unsafe {
-                cpu.goto_address.write(ap_entry);
-            }
+            cpu.goto_address.write(ap_entry);
         }
 
-        while ONLINE_CORES.load(Ordering::Acquire) < total_cpus {
-            core::hint::spin_loop();
-        }
-    } else {
-        TOTAL_CORES.store(1, Ordering::Release);
-    }
-
-    let snn_cores = if total_cpus >= 2 { total_cpus - 1 } else { 1 };
-    kprintln!(
         "[BOOT] Изолированных SNN-ядер: {} (AVX2 + CLI) | Ядро среды/IO: {}",
         snn_cores,
         if total_cpus >= 2 { total_cpus - 1 } else { 0 }
