@@ -1,0 +1,13 @@
+[package]
+name = "argon_exokernel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+limine = "0.3"
+x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = 3
