@@ -375,7 +375,7 @@ impl Avx2NeuronBank {
 // ===================================================================== //
 #[repr(C, align(32))]
 pub struct NeuronShard {
-    pub bank: Avx2NeuronBank, // Смещение 0 (строго 32-байтное выравнивание)
+    pub bank: Avx2NeuronBank,
     pub core_id: usize,
     pub base_neuron_id: u32,
     pub out_slots: [[OutSynapse; MAX_FAN_OUT]; SHARD_SIZE],
@@ -592,7 +592,6 @@ impl NeuronShard {
         let src_local = (self.rng.next_u32() as usize) & (SHARD_SIZE - 1);
         let sign = self.sign_for_neuron(src_local);
 
-        // 1. Деградация и прунинг слабых исходящих синапсов
         for slot in &mut self.out_slots[src_local] {
             if slot.is_occupied() {
                 if slot.active == 0 {
@@ -620,7 +619,6 @@ impl NeuronShard {
             }
         }
 
-        // 2. Попытка вырастить новый прото-синапс на соседнее ядро или внутри шарда
         let free_idx = self.out_slots[src_local]
             .iter()
             .position(|s| !s.is_occupied());
