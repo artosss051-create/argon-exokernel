@@ -107,14 +107,15 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
         if now_ts != last_env_ts {
             last_env_ts = now_ts;
 
-                        let left_act = MOTOR_LEFT_SPIKES.swap(0, Ordering::AcqRel) as i32;
+                                    let left_act = MOTOR_LEFT_SPIKES.swap(0, Ordering::AcqRel) as i32;
             let right_act = MOTOR_RIGHT_SPIKES.swap(0, Ordering::AcqRel) as i32;
             let force = (right_act - left_act) * 2;
 
             angular_vel += (angle / 16) - force;
             angle += angular_vel;
 
-            let r = if (angle > 0 && force > 0) || (angle < 0 && force < 0) {
+            let pred_angle = angle + angular_vel * 2;
+            let r = if (pred_angle > 0 && force > 0) || (pred_angle < 0 && force < 0) {
                 1
             } else if force != 0 {
                 -1
@@ -123,7 +124,6 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
             };
             REWARD.store(r, Ordering::Release);
 
-            let pred_angle = angle + angular_vel * 2;
             if pred_angle < -2 {
                 SENSOR_LEFT_DRIVE.store(3, Ordering::Release);
                 SENSOR_RIGHT_DRIVE.store(0, Ordering::Release);
@@ -134,6 +134,8 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
                 SENSOR_LEFT_DRIVE.store(1, Ordering::Release);
                 SENSOR_RIGHT_DRIVE.store(1, Ordering::Release);
             }
+
+            
 
 
             if now_ts % 10 == 0 {
