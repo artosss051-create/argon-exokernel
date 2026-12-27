@@ -1,67 +1,102 @@
 use core::arch::asm;
+use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 // ===================================================================== //
-// 1. КОНСТАНТЫ ЯДРА И ВИРТУАЛЬНОГО ВРЕМЕНИ (500 ТАКТОВ)                  //
+// 1. ГЛОБАЛЬНЫЕ КОНСТАНТЫ ЯДРА И БАЗОВЫЕ СТРУКТУРЫ ДАННЫХ               //
 // ===================================================================== //
 pub const MAX_CORES: usize = 8;
-pub const TARGET_TICK_NS: u64 = 500_000;     // 0.5 мс на виртуальный тик
-pub const SIM_DURATION_TICKS: u32 = 500;     // Длинный прогон обучения: 500 тактов
+pub const SPIKE_RING_CAP: usize = 1024;
+pub const WEIGHT_RING_CAP: usize = 256;
+pub const TELEMETRY_RING_CAP: usize = 512;
+
+/// Настройки виртуального времени (500 тактов по 0.5 мс = 0.25 сек в QEMU)
+pub const TARGET_TICK_NS: u64 = 500_000;
+pub const SIM_DURATION_TICKS: u32 = 500;
 pub const LOOKAHEAD_WINDOW: u32 = 4;
 pub const INTER_CORE_DELAY: u32 = 1;
 
-pub const SPIKE_RING_CAP: usize = 1024;
-pub const WEIGHT_RING_CAP: usize = 256;
-pub const TELEMETRY_RING_CAP: usize = 1024;
-
-// ===================================================================== //
-// 2. ДРАЙВЕР ПОСЛЕДОВАТЕЛЬНОГО ПОРТА COM1 (0x3F8) И МАКРОС ВЫВОДА       //
-// ===================================================================== //
-pub struct SerialPort {
-    base: u16,
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct SpikePacket {
+    pub timestamp: u32,
+    pub src_global: u32,
+    pub dst_global: u32,
+    pub weight: i8,
+    pub _pad: [u8; 3],
 }
 
+pub const ZERO_SPIKE: SpikePacket = SpikePacket {
+    timestamp: 0,
+    src_global: 0,
+    dst_global: 0,
+    weight: 0,
+    _pad: [0; 3],
+};
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct WeightSyncPacket {
+    pub src_global: u32,
+    pub dst_global: u32,
+    pub new_weight: i8,
+    pub _pad: [u8; 3],
+}
+
+pub const ZERO_WEIGHT_SYNC: WeightSyncPacket = WeightSyncPacket {
+    src_global: 0,
+    dst_global: 0,
+    new_weight: 0,
+    _pad: [0; 3],
+};
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct TelemetryEvent {
+    pub sim_ts: u32,
+    pub core_id: u16,
+    /// 1 = спайк, 2 = рождение синапса [SYN+], 3 = гибель синапса [SYN-], 4 = гомеостаз [HOMEO]
+    pub kind: u16,
+    pub arg0: u32,
+    pub arg1: u32,
+    pub value: i32,
+}
+
+pub const ZERO_TELEMETRY: TelemetryEvent = TelemetryEvent {
+    sim_ts: 0,
+    core_id: 0,
+    kind: 0,
+    arg0: 0,
+    arg1: 0,
+    value: 0,
+};
+
+// ===================================================================== //
+// 2. LOCK-FREE SERIAL PORT (COM1 0x3F8) ДЛЯ ЯДРА ВВОДА/ВЫВОДА           //
+// ===================================================================== //
+pub struct SerialPort;
+
 impl SerialPort {
-    pub const fn new(base: u16) -> Self {
-        Self { base }
-    }
-
-    #[inline(always)]
-    unsafe fn outb(port: u16, val: u8) {
-        unsafe {
-            asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn inb(port: u16) -> u8 {
-        let mut val: u8;
-        unsafe {
-            asm!("in al, dx", in("dx") port, out("al") val, options(nomem, nostack, preserves_flags));
-        }
-        val
-    }
-
     pub fn init(&self) {
         unsafe {
-            Self::outb(self.base + 1, 0x00);
-            Self::outb(self.base + 3, 0x80);
-            Self::outb(self.base + 0, 0x03);
-            Self::outb(self.base + 1, 0x00);
-            Self::outb(self.base + 3, 0x03);
-            Self::outb(self.base + 2, 0xC7);
-            Self::outb(self.base + 4, 0x0B);
+            outb(0x3F8 + 1, 0x00);
+            outb(0x3F8 + 3, 0x80);
+            outb(0x3F8 + 0, 0x03);
+            outb(0x3F8 + 1, 0x00);
+            outb(0x3F8 + 3, 0x03);
+            outb(0x3F8 + 2, 0xC7);
+            outb(0x3F8 + 4, 0x0B);
         }
     }
 
-    #[inline]
-    pub fn write_byte(&self, b: u8) {
+    #[inline(always)]
+    pub fn write_byte(&self, byte: u8) {
         unsafe {
-            while (Self::inb(self.base + 5) & 0x20) == 0 {
+            while (inb(0x3F8 + 5) & 0x20) == 0 {
                 core::hint::spin_loop();
             }
-            Self::outb(self.base, b);
+            outb(0x3F8, byte);
         }
     }
 }
@@ -78,13 +113,14 @@ impl Write for SerialPort {
     }
 }
 
+pub fn _print(args: fmt::Arguments) {
+    let mut port = SerialPort;
+    let _ = port.write_fmt(args);
+}
+
 #[macro_export]
 macro_rules! kprint {
-    ($($arg:tt)*) => {{
-        use core::fmt::Write;
-        let mut serial = $crate::argon_core::SerialPort::new(0x3F8);
-        let _ = write!(serial, $($arg)*);
-    }};
+    ($($arg:tt)*) => ($crate::argon_core::_print(format_args!($($arg)*)));
 }
 
 #[macro_export]
@@ -93,10 +129,75 @@ macro_rules! kprintln {
     ($($arg:tt)*) => ($crate::kprint!("{}\n", format_args!($($arg)*)));
 }
 
-// ===================================================================== //
-// 3. АППАРАТНАЯ ИЗОЛЯЦИЯ CPU, ВКЛЮЧЕНИЕ AVX2 И КАЛИБРОВКА TSC           //
-// ===================================================================== //
 #[inline(always)]
+pub unsafe fn outb(port: u16, val: u8) {
+    unsafe {
+        asm!("out dx, al", in("dx") port, in("al") val, options(nomem, nostack, preserves_flags));
+    }
+}
+
+#[inline(always)]
+pub unsafe fn inb(port: u16) -> u8 {
+    let ret: u8;
+    unsafe {
+        asm!("in al, dx", out("al") ret, in("dx") port, options(nomem, nostack, preserves_flags));
+    }
+    ret
+}
+
+// ===================================================================== //
+// 3. АППАРАТНЫЙ ТАЙМЕР TSC + PIT КАЛИБРОВКА                             //
+// ===================================================================== //
+pub static TSC_HZ: AtomicU64 = AtomicU64::new(2_000_000_000);
+pub static TSC_PER_TICK: AtomicU64 = AtomicU64::new(10_000);
+pub static TSC_ZERO: AtomicU64 = AtomicU64::new(0);
+
+#[inline(always)]
+pub fn read_tsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags));
+    }
+    ((hi as u64) << 32) | (lo as u64)
+}
+
+pub fn calibrate_tsc_hz() -> u64 {
+    unsafe {
+        let gate = inb(0x61);
+        outb(0x61, (gate & 0xFD) | 0x01);
+        outb(0x43, 0xB0);
+        let ticks_10ms: u16 = 11932;
+        outb(0x42, (ticks_10ms & 0xFF) as u8);
+        outb(0x42, (ticks_10ms >> 8) as u8);
+
+        let tsc_start = read_tsc();
+        while (inb(0x61) & 0x20) == 0 {
+            core::hint::spin_loop();
+        }
+        let tsc_end = read_tsc();
+        outb(0x61, gate);
+
+        let delta = tsc_end.saturating_sub(tsc_start);
+        if delta > 100_000 {
+            delta * 100
+        } else {
+            2_500_000_000
+        }
+    }
+}
+
+#[inline(always)]
+pub fn current_sim_ts() -> u32 {
+    let zero = TSC_ZERO.load(Ordering::Acquire);
+    let step = TSC_PER_TICK.load(Ordering::Acquire).max(1);
+    let now = read_tsc();
+    (now.saturating_sub(zero) / step) as u32
+}
+
+// ===================================================================== //
+// 4. АППАРАТНАЯ ИЗОЛЯЦИЯ ЯДРА И ВКЛЮЧЕНИЕ AVX2 (CR0/CR4/XCR0 + CLI)     //
+// ===================================================================== //
 pub unsafe fn isolate_and_enable_simd() {
     unsafe {
         asm!("cli", options(nomem, nostack));
@@ -112,76 +213,94 @@ pub unsafe fn isolate_and_enable_simd() {
         cr4 |= (1 << 9) | (1 << 18);
         asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
 
-        let mut xcr0_lo: u32;
-        let xcr0_hi: u32;
-        asm!("xor ecx, ecx; xgetbv", out("eax") xcr0_lo, out("edx") xcr0_hi, out("ecx") _, options(nomem, nostack));
-        xcr0_lo |= 0b111;
-        asm!("xor ecx, ecx; xsetbv", in("eax") xcr0_lo, in("edx") xcr0_hi, out("ecx") _, options(nomem, nostack));
+        asm!(
+            "xor ecx, ecx",
+            "xgetbv",
+            "or eax, 0b111",
+            "xsetbv",
+            out("eax") _,
+            out("edx") _,
+            out("ecx") _,
+            options(nomem, nostack)
+        );
     }
-}
-
-#[inline(always)]
-pub fn read_tsc() -> u64 {
-    let lo: u32;
-    let hi: u32;
-    unsafe {
-        asm!("lfence; rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
-    }
-    ((hi as u64) << 32) | (lo as u64)
-}
-
-pub fn calibrate_tsc_hz() -> u64 {
-    unsafe {
-        let mut gate: u8;
-        asm!("in al, 0x61", out("al") gate, options(nomem, nostack));
-        gate = (gate & 0xFD) | 0x01;
-        asm!("out 0x61, al", in("al") gate, options(nomem, nostack));
-
-        asm!("mov al, 0xB0; out 0x43, al", out("al") _, options(nomem, nostack));
-        let count: u16 = 11932; // ~10 мс при частоте PIT 1.193182 МГц
-        asm!("out 0x42, al", in("al") (count & 0xFF) as u8, options(nomem, nostack));
-        asm!("out 0x42, al", in("al") (count >> 8) as u8, options(nomem, nostack));
-
-        let start = read_tsc();
-        loop {
-            let status: u8;
-            asm!("in al, 0x61", out("al") status, options(nomem, nostack));
-            if (status & 0x20) != 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        let end = read_tsc();
-        end.saturating_sub(start) * 100
-    }
-}
-
-#[inline(always)]
-pub fn current_sim_ts(tsc_zero: u64, tsc_per_tick: u64) -> u32 {
-    let elapsed = read_tsc().saturating_sub(tsc_zero);
-    (elapsed / tsc_per_tick) as u32
 }
 
 pub fn idle_loop() -> ! {
     loop {
         unsafe {
-            asm!("hlt", options(nomem, nostack));
+            asm!("cli; hlt", options(nomem, nostack));
         }
     }
 }
 
 // ===================================================================== //
-// 4. ГЛОБАЛЬНАЯ СИНХРОНИЗАЦИЯ ВРЕМЕНИ (GVT) И LOCK-FREE SPSC ОЧЕРЕДИ    //
+// 5. LOCK-FREE SPSC RING BUFFER И GVT (SAFE TIME WINDOW)                //
 // ===================================================================== //
 #[repr(align(64))]
-pub struct CachePaddedU32(pub AtomicU32);
+pub struct CacheAlignedIndex(pub AtomicUsize);
 
+#[repr(align(64))]
+pub struct CacheAlignedU32(pub AtomicU32);
+
+pub struct SpscRing<T: Copy, const N: usize> {
+    head: CacheAlignedIndex,
+    tail: CacheAlignedIndex,
+    buf: [UnsafeCell<T>; N],
+}
+
+unsafe impl<T: Copy + Send, const N: usize> Sync for SpscRing<T, N> {}
+
+impl<T: Copy, const N: usize> SpscRing<T, N> {
+    pub const fn new(_zero: T) -> Self {
+        Self {
+            head: CacheAlignedIndex(AtomicUsize::new(0)),
+            tail: CacheAlignedIndex(AtomicUsize::new(0)),
+            buf: unsafe { core::mem::zeroed() },
+        }
+    }
+
+    #[inline(always)]
+    pub fn push(&self, item: T) -> bool {
+        let head = self.head.0.load(Ordering::Relaxed);
+        let next_head = (head + 1) & (N - 1);
+        if next_head == self.tail.0.load(Ordering::Acquire) {
+            return false;
+        }
+        unsafe {
+            *self.buf[head].get() = item;
+        }
+        self.head.0.store(next_head, Ordering::Release);
+        true
+    }
+
+    #[inline(always)]
+    pub fn pop(&self) -> Option<T> {
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        if tail == self.head.0.load(Ordering::Acquire) {
+            return None;
+        }
+        let item = unsafe { *self.buf[tail].get() };
+        let next_tail = (tail + 1) & (N - 1);
+        self.tail.0.store(next_tail, Ordering::Release);
+        Some(item)
+    }
+}
+
+pub static ONLINE_CORES: AtomicUsize = AtomicUsize::new(1);
+pub static TOTAL_CORES: AtomicUsize = AtomicUsize::new(1);
 pub static START_SIMULATION: AtomicBool = AtomicBool::new(false);
-pub static TSC_ZERO: AtomicU64 = AtomicU64::new(0);
-pub static TSC_PER_SIM_TICK: AtomicU64 = AtomicU64::new(10_000);
-pub static CORE_LOCAL_TS: [CachePaddedU32; MAX_CORES] =
-    [const { CachePaddedU32(AtomicU32::new(0)) }; MAX_CORES];
+pub static FINISHED_SNN_CORES: AtomicUsize = AtomicUsize::new(0);
 
+pub static TOTAL_SPIKES: AtomicU64 = AtomicU64::new(0);
+pub static TOTAL_SYN_BORN: AtomicU64 = AtomicU64::new(0);
+pub static TOTAL_SYN_DIED: AtomicU64 = AtomicU64::new(0);
+pub static TOTAL_ELAPSED_TSC: AtomicU64 = AtomicU64::new(0);
+
+pub static CORE_LOCAL_TS: [CacheAlignedU32; MAX_CORES] =
+    [const { CacheAlignedU32(AtomicU32::new(0)) }; MAX_CORES];
+
+#[inline(always)]
 pub fn compute_gvt(snn_cores: usize) -> u32 {
     let mut min_ts = u32::MAX;
     for i in 0..snn_cores {
@@ -193,117 +312,14 @@ pub fn compute_gvt(snn_cores: usize) -> u32 {
     min_ts
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct SpikePacket {
-    pub timestamp: u32,
-    pub source_id: u32,
-    pub target_id: u32,
-    pub weight: i8,
-    pub _pad: [u8; 3],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct WeightSyncPacket {
-    pub src_global: u32,
-    pub target_global: u32,
-    pub new_weight: i8,
-    pub delay: u8,
-    pub _pad: [u8; 6],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct TelemetryEvent {
-    pub sim_ts: u32,
-    pub core_id: u8,
-    pub kind: u8,
-    pub neuron_id: u16,
-    pub value: i32,
-    pub _pad: [u8; 4],
-}
-
-#[repr(align(64))]
-pub struct SpscRing<T: Copy, const N: usize> {
-    head: AtomicU32,
-    _pad1: [u8; 60],
-    tail: AtomicU32,
-    _pad2: [u8; 60],
-    buf: [core::cell::UnsafeCell<T>; N],
-}
-
-unsafe impl<T: Copy + Send, const N: usize> Sync for SpscRing<T, N> {}
-
-impl<T: Copy, const N: usize> SpscRing<T, N> {
-    pub const fn new(zero: T) -> Self {
-        Self {
-            head: AtomicU32::new(0),
-            _pad1: [0; 60],
-            tail: AtomicU32::new(0),
-            _pad2: [0; 60],
-                     buf: unsafe { core::mem::zeroed() },
-
-        }
-    }
-
-    #[inline]
-    pub fn push(&self, item: T) -> bool {
-        let head = self.head.load(Ordering::Relaxed);
-        let next = (head + 1) & ((N as u32) - 1);
-        if next == self.tail.load(Ordering::Acquire) {
-            return false;
-        }
-        unsafe {
-            *self.buf[head as usize].get() = item;
-        }
-        self.head.store(next, Ordering::Release);
-        true
-    }
-
-    #[inline]
-    pub fn pop(&self) -> Option<T> {
-        let tail = self.tail.load(Ordering::Relaxed);
-        if tail == self.head.load(Ordering::Acquire) {
-            return None;
-        }
-        let item = unsafe { *self.buf[tail as usize].get() };
-        let next = (tail + 1) & ((N as u32) - 1);
-        self.tail.store(next, Ordering::Release);
-        Some(item)
-    }
-}
-
-const ZERO_SPIKE: SpikePacket = SpikePacket {
-    timestamp: 0,
-    source_id: 0,
-    target_id: 0,
-    weight: 0,
-    _pad: [0; 3],
-};
-
-const ZERO_WEIGHT: WeightSyncPacket = WeightSyncPacket {
-    src_global: 0,
-    target_global: 0,
-    new_weight: 0,
-    delay: 1,
-    _pad: [0; 6],
-};
-
-const ZERO_TELEMETRY: TelemetryEvent = TelemetryEvent {
-    sim_ts: 0,
-    core_id: 0,
-    kind: 0,
-    neuron_id: 0,
-    value: 0,
-    _pad: [0; 4],
-};
-
+// ===================================================================== //
+// 6. МЕЖЪЯДЕРНЫЕ МАТРИЦЫ КАНАЛОВ SPSC                                   //
+// ===================================================================== //
 pub static SPIKE_MATRIX: [[SpscRing<SpikePacket, SPIKE_RING_CAP>; MAX_CORES]; MAX_CORES] =
     [const { [const { SpscRing::new(ZERO_SPIKE) }; MAX_CORES] }; MAX_CORES];
 
 pub static WEIGHT_SYNC_MATRIX: [[SpscRing<WeightSyncPacket, WEIGHT_RING_CAP>; MAX_CORES];
-    MAX_CORES] = [const { [const { SpscRing::new(ZERO_WEIGHT) }; MAX_CORES] }; MAX_CORES];
+    MAX_CORES] = [const { [const { SpscRing::new(ZERO_WEIGHT_SYNC) }; MAX_CORES] }; MAX_CORES];
 
 pub static TELEMETRY_QUEUES: [SpscRing<TelemetryEvent, TELEMETRY_RING_CAP>; MAX_CORES] =
     [const { SpscRing::new(ZERO_TELEMETRY) }; MAX_CORES];

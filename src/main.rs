@@ -1,34 +1,29 @@
 #![no_std]
 #![no_main]
 
-#[macro_use]
-pub mod argon_core;
-pub mod api;
+mod api;
+mod argon_core;
 
-use core::arch::asm;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 use limine::BaseRevision;
-use limine::mp::Cpu;
-use limine::request::{MpRequest, RequestsEndMarker, RequestsStartMarker};
+use limine::mp::{Cpu, Request as MpRequest};
+use limine::request::{RequestsEndMarker, RequestsStartMarker};
 
 use crate::api::{
     MOTOR_LEFT_SPIKES, MOTOR_RIGHT_SPIKES, NeuronShard, REWARD, SENSOR_LEFT_DRIVE,
     SENSOR_RIGHT_DRIVE, SHARD_SIZE, SHARDS, SYNAPTOGENESIS_PERIOD,
 };
 use crate::argon_core::{
-    CORE_LOCAL_TS, LOOKAHEAD_WINDOW, MAX_CORES, SIM_DURATION_TICKS,
-    START_SIMULATION, SerialPort, TARGET_TICK_NS, TELEMETRY_QUEUES, TSC_PER_SIM_TICK, TSC_ZERO,
+    CORE_LOCAL_TS, FINISHED_SNN_CORES, LOOKAHEAD_WINDOW, ONLINE_CORES, SIM_DURATION_TICKS,
+    START_SIMULATION, TARGET_TICK_NS, TELEMETRY_QUEUES, TOTAL_CORES, TOTAL_ELAPSED_TSC,
+    TOTAL_SPIKES, TOTAL_SYN_BORN, TOTAL_SYN_DIED, TSC_HZ, TSC_PER_TICK, TSC_ZERO,
     TelemetryEvent, calibrate_tsc_hz, compute_gvt, current_sim_ts, idle_loop,
     isolate_and_enable_simd, read_tsc,
 };
 
 // ===================================================================== //
-// 1. МАРКЕРЫ И ЗАПРОСЫ ЗАГРУЗЧИКА LIMINE                                //
+// 1. LIMINE BOOTLOADER REQUESTS                                         //
 // ===================================================================== //
-#[used]
-#[unsafe(link_section = ".requests_start_marker")]
-static _START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
-
 #[used]
 #[unsafe(link_section = ".requests")]
 static BASE_REVISION: BaseRevision = BaseRevision::new();
@@ -38,20 +33,27 @@ static BASE_REVISION: BaseRevision = BaseRevision::new();
 static MP_REQUEST: MpRequest = MpRequest::new();
 
 #[used]
+#[unsafe(link_section = ".requests_start_marker")]
+static _START_MARKER: RequestsStartMarker = RequestsStartMarker::new();
+
+#[used]
 #[unsafe(link_section = ".requests_end_marker")]
 static _END_MARKER: RequestsEndMarker = RequestsEndMarker::new();
 
 // ===================================================================== //
-// 2. СЕНСОМОТОРНЫЙ МОСТ И СЕРВИСНОЕ ЯДРО СРЕДЫ (500 ТАКТОВ + ПРУНИНГ)    //
+// 2. ЯДРО СРЕДЫ, ТЕЛЕМЕТРИИ И ВВОДА-ВЫВОДА (ENVIRONMENT & IO CORE)       //
 // ===================================================================== //
 fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
-    let tsc_zero = TSC_ZERO.load(Ordering::Acquire);
-    let tsc_per_tick = TSC_PER_SIM_TICK.load(Ordering::Acquire);
+    CORE_LOCAL_TS[env_core_idx]
+        .0
+        .store(u32::MAX, Ordering::Release);
+
     let mut last_env_ts: u32 = u32::MAX;
     let mut angle: i32 = 15;
     let mut angular_vel: i32 = 2;
     let mut acc_left: i32 = 0;
     let mut acc_right: i32 = 0;
+
     let mut logged_spikes: u64 = 0;
     let mut born_count: u64 = 0;
     let mut died_count: u64 = 0;
@@ -59,15 +61,12 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
     kprintln!(
         "[ENV/IO] Core #{} запущен (TSC_PER_TICK={} тактов = {} нс)",
         env_core_idx,
-        tsc_per_tick,
+        TSC_PER_TICK.load(Ordering::Acquire),
         TARGET_TICK_NS
     );
 
     loop {
-        let now_ts = current_sim_ts(tsc_zero, tsc_per_tick);
-        if now_ts >= SIM_DURATION_TICKS {
-            break;
-        }
+        let now_ts = current_sim_ts();
 
         for c in 0..snn_cores {
             while let Some(ev) = TELEMETRY_QUEUES[c].pop() {
@@ -81,13 +80,13 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
                                 "   [SYN-] t={:03} Core #{} умер синапс: #{} -> #{}",
                                 ev.sim_ts,
                                 ev.core_id,
-                                ev.value,
-                                ev.neuron_id
+                                ev.arg0,
+                                ev.arg1
                             );
                         }
                     }
                     4 => {
-                        if ev.sim_ts % 100 == 0 {
+                        if ev.sim_ts % 50 == 0 {
                             kprintln!(
                                 "   [HOMEO] t={:03} Core #{} ср. порог={}",
                                 ev.sim_ts,
@@ -155,71 +154,66 @@ fn run_environment_and_telemetry(env_core_idx: usize, snn_cores: usize) -> ! {
             }
         }
 
-        core::hint::spin_loop();
-    }
-
-    let mut gvt_guard: u32 = 0;
-    while compute_gvt(snn_cores) < SIM_DURATION_TICKS {
-        gvt_guard = gvt_guard.wrapping_add(1);
-        if gvt_guard > 10_000_000 {
-            kprintln!("[WARN] Таймаут ожидания GVT — принудительное завершение!");
-            break;
-        }
-        core::hint::spin_loop();
-    }
-
-    for c in 0..snn_cores {
-        while let Some(ev) = TELEMETRY_QUEUES[c].pop() {
-            match ev.kind {
-                1 => logged_spikes += 1,
-                2 => born_count += 1,
-                3 => died_count += 1,
-                _ => {}
+        if FINISHED_SNN_CORES.load(Ordering::Acquire) >= snn_cores {
+            for c in 0..snn_cores {
+                while let Some(ev) = TELEMETRY_QUEUES[c].pop() {
+                    match ev.kind {
+                        1 => logged_spikes += 1,
+                        2 => born_count += 1,
+                        3 => died_count += 1,
+                        _ => {}
+                    }
+                }
             }
+
+            let total_tsc = TOTAL_ELAPSED_TSC.load(Ordering::Acquire);
+            let spikes = TOTAL_SPIKES.load(Ordering::Acquire).max(logged_spikes);
+            let born = TOTAL_SYN_BORN.load(Ordering::Acquire).max(born_count);
+            let died = TOTAL_SYN_DIED.load(Ordering::Acquire).max(died_count);
+
+            kprintln!("==================================================");
+            kprintln!(
+                "[DONE] Симуляция ({} тактов, {} нейронов) завершена! AVX2 + Битовая маска ОК.",
+                SIM_DURATION_TICKS,
+                snn_cores * SHARD_SIZE
+            );
+            kprintln!(
+                "[STATS] Спайков: {} | Синапсов рождено: +{} / умерло: -{}",
+                spikes,
+                born,
+                died
+            );
+            kprintln!(
+                "[PERF] Всего тактов CPU: {} (~{} тактов/тик)",
+                total_tsc,
+                total_tsc / (SIM_DURATION_TICKS as u64).max(1)
+            );
+            idle_loop();
         }
+
+        core::hint::spin_loop();
     }
-
-    let total_tsc = read_tsc().saturating_sub(tsc_zero);
-    kprintln!("==================================================");
-    kprintln!(
-        "[DONE] Симуляция ({} тактов) завершена! Многослойная SNN + Прунинг ОК.",
-        SIM_DURATION_TICKS
-    );
-    kprintln!(
-        "[STATS] Спайков: {} | Синапсов рождено: +{} / умерло: -{}",
-        logged_spikes,
-        born_count,
-        died_count
-    );
-    kprintln!(
-        "[PERF] Всего тактов CPU: {} (~{} тактов/тик)",
-        total_tsc,
-        total_tsc / (SIM_DURATION_TICKS as u64)
-    );
-
-    idle_loop();
 }
 
 // ===================================================================== //
-// 3. ИЗОЛИРОВАННЫЙ SNN-ВОРКЕР (3-СЛОЙНАЯ МЕЖЪЯДЕРНАЯ ТОПОЛОГИЯ)          //
+// 3. ИЗОЛИРОВАННЫЙ НЕЙРОМОРФНЫЙ ВОРКЕР (SNN CORE — БЕЗ I/O И ПРЕРЫВАНИЙ) //
 // ===================================================================== //
 fn run_isolated_snn_worker(core_idx: usize, snn_cores: usize) -> ! {
-    let shard: &mut NeuronShard = unsafe { &mut *core::ptr::addr_of_mut!(SHARDS[core_idx]) };
-    shard.init_identity(core_idx);
+    let shard: &mut NeuronShard = unsafe { &mut SHARDS[core_idx] };
 
+    // Тормозной интернейрон #410 (первый при EXCITATORY_COUNT = 410)
     if core_idx == 0 {
-        // Слой 1 (Сенсоры 0, 1) -> слабый прямой рефлекс + проекция в ассоциативный Core #1
         shard.set_outgoing(0, 48, 1, 1);
         shard.set_outgoing(1, 49, 1, 1);
-        shard.set_outgoing(0, 51, 2, 1);
-        shard.set_outgoing(1, 51, 2, 1);
-        shard.set_outgoing(51, 48, -1, 2);
-        shard.set_outgoing(51, 49, -1, 2);
+        shard.set_outgoing(0, 410, 2, 1);
+        shard.set_outgoing(1, 410, 2, 1);
+        shard.set_outgoing(410, 48, -1, 2);
+        shard.set_outgoing(410, 49, -1, 2);
 
         shard.register_incoming(48, 0, 1);
         shard.register_incoming(49, 1, 1);
-        shard.register_incoming(48, 51, -1);
-        shard.register_incoming(49, 51, -1);
+        shard.register_incoming(48, 410, -1);
+        shard.register_incoming(49, 410, -1);
 
         if snn_cores > 1 {
             let core1_base = SHARD_SIZE as u32;
@@ -227,7 +221,6 @@ fn run_isolated_snn_worker(core_idx: usize, snn_cores: usize) -> ! {
             shard.set_outgoing(1, core1_base + 1, 2, 1);
         }
     } else if core_idx == 1 {
-        // Слой 2 (Ассоциативный Core #1) -> Слой 3 на Core #2 и коррекция моторов
         if snn_cores > 2 {
             let core2_base = (SHARD_SIZE * 2) as u32;
             shard.set_outgoing(0, core2_base, 2, 1);
@@ -235,118 +228,115 @@ fn run_isolated_snn_worker(core_idx: usize, snn_cores: usize) -> ! {
         }
         shard.set_outgoing(0, 48, 2, 1);
         shard.set_outgoing(1, 49, 2, 1);
-        shard.set_outgoing(0, (SHARD_SIZE + 51) as u32, 2, 1);
-        shard.set_outgoing(51, 0, -1, 1);
-        shard.set_outgoing(51, 1, -1, 1);
+        shard.set_outgoing(0, (SHARD_SIZE + 410) as u32, 2, 1);
+        shard.set_outgoing(410, 0, -1, 1);
+        shard.set_outgoing(410, 1, -1, 1);
     } else if core_idx == 2 {
-        // Слой 3 (Глубокий интегратор Core #2) -> Моторы Core #0 (48, 49) и торможение #51
         shard.set_outgoing(0, 48, 2, 1);
         shard.set_outgoing(1, 49, 2, 1);
-        shard.set_outgoing(0, (SHARD_SIZE * 2 + 51) as u32, 2, 1);
-        shard.set_outgoing(51, 0, -1, 1);
-        shard.set_outgoing(51, 1, -1, 1);
+        shard.set_outgoing(0, (SHARD_SIZE * 2 + 410) as u32, 2, 1);
+        shard.set_outgoing(410, 0, -1, 1);
+        shard.set_outgoing(410, 1, -1, 1);
     }
 
     while !START_SIMULATION.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
 
-    let tsc_zero = TSC_ZERO.load(Ordering::Acquire);
-    let tsc_per_tick = TSC_PER_SIM_TICK.load(Ordering::Acquire);
+    let t_start = read_tsc();
     let mut last_tick: u32 = u32::MAX;
 
     loop {
-        let raw_ts = current_sim_ts(tsc_zero, tsc_per_tick);
-
-        let gvt = compute_gvt(snn_cores);
-        if raw_ts > gvt + LOOKAHEAD_WINDOW {
-            CORE_LOCAL_TS[core_idx]
-                .0
-                .store(gvt + LOOKAHEAD_WINDOW, Ordering::Release);
-            core::hint::spin_loop();
-            continue;
-        }
-
-        CORE_LOCAL_TS[core_idx].0.store(raw_ts, Ordering::Release);
-
+        let raw_ts = current_sim_ts();
         if raw_ts >= SIM_DURATION_TICKS {
             break;
         }
 
-        let reward = REWARD.load(Ordering::Acquire);
+        let gvt = compute_gvt(snn_cores);
+        if raw_ts > gvt.saturating_add(LOOKAHEAD_WINDOW) {
+            core::hint::spin_loop();
+            continue;
+        }
 
-        shard.drain_weight_updates(snn_cores);
+        shard.poll_incoming_rings(snn_cores);
 
         if raw_ts != last_tick {
             last_tick = raw_ts;
+
+            // Очищаем битовую маску спайков [u64; 8] на старте нового тика
+            shard.bank.clear_spike_bitmap();
 
             unsafe {
                 shard.bank.avx2_homeostasis_and_decay_sweep(raw_ts);
             }
 
-            if raw_ts > 0 && raw_ts % 100 == 0 {
-                let sum: i32 = shard.bank.thresholds.iter().map(|&t| t as i32).sum();
-                let avg_thresh = sum / (SHARD_SIZE as i32);
-                let _ = TELEMETRY_QUEUES[core_idx].push(TelemetryEvent {
-                    sim_ts: raw_ts,
-                    core_id: core_idx as u8,
-                    kind: 4,
-                    neuron_id: 0,
-                    value: avg_thresh,
-                    _pad: [0; 4],
-                });
+            if raw_ts > 0 && (raw_ts % SYNAPTOGENESIS_PERIOD) == 0 {
+                shard.try_synaptogenesis(raw_ts, snn_cores);
             }
 
-            if raw_ts > 0 && raw_ts % SYNAPTOGENESIS_PERIOD == 0 {
-                shard.run_structural_synaptogenesis(raw_ts, snn_cores, reward);
+            if raw_ts > 0 && (raw_ts % 50) == 0 {
+                let _ = TELEMETRY_QUEUES[core_idx].push(TelemetryEvent {
+                    sim_ts: raw_ts,
+                    core_id: core_idx as u16,
+                    kind: 4,
+                    arg0: 0,
+                    arg1: 0,
+                    value: shard.bank.average_threshold(),
+                });
             }
 
             if core_idx == 0 {
                 let s_left = SENSOR_LEFT_DRIVE.load(Ordering::Acquire);
                 let s_right = SENSOR_RIGHT_DRIVE.load(Ordering::Acquire);
                 if s_left > 0 {
-                    shard.inject_and_propagate(0, u32::MAX, raw_ts, s_left, snn_cores, reward);
+                    shard.inject_external(0, s_left, raw_ts, snn_cores);
                 }
                 if s_right > 0 {
-                    shard.inject_and_propagate(1, u32::MAX, raw_ts, s_right, snn_cores, reward);
+                    shard.inject_external(1, s_right, raw_ts, snn_cores);
                 }
             }
         }
 
+        let reward = REWARD.load(Ordering::Acquire);
         shard.process_until(raw_ts, snn_cores, reward);
+
+        CORE_LOCAL_TS[core_idx].0.store(raw_ts, Ordering::Release);
+        core::hint::spin_loop();
     }
 
+    let elapsed = read_tsc().saturating_sub(t_start);
+    if core_idx == 0 {
+        TOTAL_ELAPSED_TSC.store(elapsed, Ordering::Release);
+    }
     CORE_LOCAL_TS[core_idx]
         .0
-        .store(SIM_DURATION_TICKS, Ordering::Release);
+        .store(u32::MAX, Ordering::Release);
+    FINISHED_SNN_CORES.fetch_add(1, Ordering::AcqRel);
+
     idle_loop();
 }
 
 // ===================================================================== //
-// 4. ТОЧКИ ВХОДА SMP (BSP + AP)                                        //
+// 4. ТОЧКИ ВХОДА SMP (AP И BSP)                                         //
 // ===================================================================== //
-static ONLINE_CORES: AtomicUsize = AtomicUsize::new(0);
-static TOTAL_CORES: AtomicUsize = AtomicUsize::new(1);
-
 unsafe extern "C" fn ap_entry(cpu: &Cpu) -> ! {
     unsafe {
         isolate_and_enable_simd();
     }
 
-    let core_idx = ONLINE_CORES.fetch_add(1, Ordering::AcqRel);
-    assert!(core_idx < MAX_CORES, "Превышен лимит MAX_CORES!");
+    let core_idx = cpu.id as usize;
+    ONLINE_CORES.fetch_add(1, Ordering::AcqRel);
 
     while !START_SIMULATION.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
 
-    let total_cpus = TOTAL_CORES.load(Ordering::Acquire);
-    if total_cpus >= 2 && core_idx == total_cpus - 1 {
-        let snn_cores = total_cpus - 1;
+    let total = TOTAL_CORES.load(Ordering::Acquire);
+    let snn_cores = if total >= 2 { total - 1 } else { 1 };
+
+    if total >= 2 && core_idx == total - 1 {
         run_environment_and_telemetry(core_idx, snn_cores);
     } else {
-        let snn_cores = if total_cpus >= 2 { total_cpus - 1 } else { 1 };
-        let _ = cpu.id;
         run_isolated_snn_worker(core_idx, snn_cores);
     }
 }
@@ -357,26 +347,31 @@ unsafe extern "C" fn _start() -> ! {
         isolate_and_enable_simd();
     }
 
-    SerialPort::new(0x3F8).init();
-    assert!(
-        BASE_REVISION.is_supported(),
-        "Limine Base Revision не поддерживается!"
-    );
+    let port = argon_core::SerialPort;
+    port.init();
 
-    let bsp_idx = ONLINE_CORES.fetch_add(1, Ordering::AcqRel);
+    assert!(BASE_REVISION.is_supported(), "Limine Base Revision mismatch");
+
     kprintln!("==================================================");
-    kprintln!("🚀 ARGON EXOKERNEL (Modular: Core + API + Main)");
+    kprintln!("🚀 ARGON EXOKERNEL (8x Scale: 1536 Neurons + Bitmask)");
     kprintln!("==================================================");
 
     let tsc_hz = calibrate_tsc_hz();
-    let tsc_per_tick = ((tsc_hz / 1_000_000) * TARGET_TICK_NS) / 1_000;
-    TSC_PER_SIM_TICK.store(tsc_per_tick.max(1000), Ordering::Release);
+    TSC_HZ.store(tsc_hz, Ordering::Release);
+    let tsc_per_tick = ((tsc_hz as u128 * TARGET_TICK_NS as u128) / 1_000_000_000u128) as u64;
+    TSC_PER_TICK.store(tsc_per_tick.max(1), Ordering::Release);
+
     kprintln!(
         "[TSC] Частота: {} МГц | Шаг тика ({} нс): {} тактов TSC",
         tsc_hz / 1_000_000,
         TARGET_TICK_NS,
         tsc_per_tick
     );
+
+    let mut bsp_idx: usize = 0;
+    if let Some(mp_response) = MP_REQUEST.get_response() {
+        bsp_idx = mp_response.bsp_lapic_id() as usize;
+    }
 
     let mut total_cpus = 1;
     if let Some(mp_response) = MP_REQUEST.get_response() {
@@ -385,7 +380,7 @@ unsafe extern "C" fn _start() -> ! {
         assert!(total_cpus <= MAX_CORES, "Слишком много ядер для матриц SPSC!");
         TOTAL_CORES.store(total_cpus, Ordering::Release);
 
-                       for cpu in cpus {
+        for cpu in cpus {
             if cpu.id == mp_response.bsp_lapic_id() {
                 continue;
             }
@@ -399,10 +394,11 @@ unsafe extern "C" fn _start() -> ! {
         TOTAL_CORES.store(1, Ordering::Release);
     }
 
-        let snn_cores = if total_cpus >= 2 { total_cpus - 1 } else { 1 };
+    let snn_cores = if total_cpus >= 2 { total_cpus - 1 } else { 1 };
     kprintln!(
-        "[BOOT] Изолированных SNN-ядер: {} (AVX2 + CLI) | Ядро среды/IO: {}",
+        "[BOOT] Изолированных SNN-ядер: {} ({} нейронов, AVX2 + CLI) | Ядро среды/IO: {}",
         snn_cores,
+        snn_cores * SHARD_SIZE,
         if total_cpus >= 2 { total_cpus - 1 } else { 0 }
     );
 
@@ -412,10 +408,10 @@ unsafe extern "C" fn _start() -> ! {
     run_isolated_snn_worker(bsp_idx, snn_cores);
 }
 
-
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    kprintln!("\n🚨 [KERNEL PANIC] {}", info);
+    kprintln!("
+🔥 [KERNEL PANIC] {}", info);
     loop {
         unsafe {
             asm!("cli; hlt", options(nomem, nostack));
