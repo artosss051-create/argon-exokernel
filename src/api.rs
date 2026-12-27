@@ -248,6 +248,7 @@ impl Avx2NeuronBank {
         self.spike_bitmap[local_idx >> 6] |= 1u64 << (local_idx & 63);
     }
 
+    /// Извлекает индекс следующего выстрелившего нейрона за 1 такт CPU (tzcnt + blsr)
     #[inline(always)]
     pub fn take_next_fired(&mut self) -> Option<usize> {
         for word_idx in 0..(SHARD_SIZE / 64) {
@@ -261,6 +262,7 @@ impl Avx2NeuronBank {
         None
     }
 
+    /// Аппаратный 256-битный AVX2 свип по всем 512 нейронам (1024 байта на массив)
     pub unsafe fn avx2_homeostasis_and_decay_sweep(&mut self, current_ts: u32) {
         #[repr(C, align(32))]
         struct Align32([i16; 16]);
@@ -550,7 +552,7 @@ impl NeuronShard {
         }
         let post_sign = self.sign_for_neuron(post_local);
 
-                for idx in 0..MAX_FAN_IN {
+        for idx in 0..MAX_FAN_IN {
             let syn = &mut self.in_slots[post_local][idx];
             if !syn.is_occupied() {
                 continue;
@@ -576,15 +578,11 @@ impl NeuronShard {
                     let mag = ((syn.acc.abs() >> 8) as i8).clamp(1, 3);
                     let new_w = pre_sign * mag;
                     if new_w != syn.weight {
+                        syn.weight = new_w;
                         self.sync_weight_to_pre(pre_global, post_local, new_w, snn_cores);
-
                     }
                 } else if syn.acc.abs() < THRESH_PRUNE {
                     syn.active = 0;
-                }
-            }
-        }
-
                 }
             }
         }
