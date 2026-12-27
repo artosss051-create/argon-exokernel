@@ -20,12 +20,6 @@ const THRESH_ACTIVE: i16 = 358;         // ±1.4 (созревание прот�
 const THRESH_PRUNE: i16 = 180;          // ±0.7 (деактивация при отсутствии подкрепления)
 const THRESH_DEATH: i16 = 120;          // ±0.47 (отмирание и удаление слота синапса)
 
-// Параметры гомеостаза (Intrinsic Plasticity / Адаптивный порог)
-const BASE_THRESHOLD: i16 = 3 * FP_ONE as i16; // 768 (3.0)
-const MIN_THRESHOLD: i16 = 2 * FP_ONE as i16;  // 512 (2.0 — максимальная возбудимость)
-const MAX_THRESHOLD: i16 = 6 * FP_ONE as i16;  // 1536 (6.0 — защита от перевозбуждения)
-const HOMEOSTASIS_UP_STEP: i16 = 48;           // +0.1875 при каждом выстреле
-const HOMEOSTASIS_DOWN_STEP: i16 = 16;         // -0.0625 релаксация порога при молчании
 
 // Глобальные сенсомоторные каналы связи между Средой и SNN
 pub static REWARD: AtomicI8 = AtomicI8::new(0);
