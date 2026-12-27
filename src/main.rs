@@ -391,6 +391,8 @@ unsafe extern "C" fn _start() -> ! {
             }
             cpu.goto_address.write(ap_entry);
         }
+    let snn_cores = if total_cpus >= 2 { total_cpus - 1 } else { 1 };
+    kprintln!(
 
         "[BOOT] Изолированных SNN-ядер: {} (AVX2 + CLI) | Ядро среды/IO: {}",
         snn_cores,
